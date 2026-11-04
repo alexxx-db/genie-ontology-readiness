@@ -57,10 +57,10 @@ env:
   - name: FORCE_SP
     value: "false"
   # Per-user assessment/plan history persistence (Lakebase). post_deploy.py sets
-  # these: it creates the database on the shared instance, attaches the
-  # 'lakebase-db' app resource, and pins the host/user/database/instance below. The app
-  # authenticates to Postgres with an instance-scoped database credential minted from
-  # the Databricks database credentials API.
+  # these: it creates the database on the Lakebase (Autoscaling) project branch,
+  # attaches the 'lakebase-db' app resource, and pins the host/user/database/endpoint
+  # below. The app authenticates to Postgres with a credential minted for that endpoint
+  # (POST /api/2.0/postgres/credentials).
   - name: USE_LAKEBASE
     value: "false"
   - name: LAKEBASE_HOST
@@ -69,8 +69,9 @@ env:
     value: ""
   - name: LAKEBASE_DATABASE
     value: "ontology_readiness"
-  # Lakebase Autoscaling endpoint resource name. Leave empty for Provisioned.
+  # Lakebase Autoscaling endpoint resource name (projects/.../endpoints/...).
   - name: LAKEBASE_ENDPOINT_NAME
     value: ""
+  # Legacy Provisioned instance name (retired); only read when no endpoint is set.
   - name: LAKEBASE_INSTANCE_NAME
     value: ""

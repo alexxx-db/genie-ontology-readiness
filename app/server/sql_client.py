@@ -295,7 +295,33 @@ async def _execute_once(query: str, parameters: Optional[dict[str, Any]], force_
                 statement_id = result.get("statement_id")
                 result = await _poll_statement(session, host, auth_headers, statement_id)
 
+            await _fetch_remaining_chunks(session, host, auth_headers, result)
             return _parse_result(result)
+
+
+async def _fetch_remaining_chunks(session: aiohttp.ClientSession, host: str, auth_headers: dict,
+                                  result: dict) -> None:
+    """Append every further result chunk to ``result["result"]["data_array"]``.
+
+    An INLINE result larger than one chunk comes back with only the first chunk plus
+    ``next_chunk_internal_link``; without following it, rows past the first chunk are
+    silently dropped."""
+    first = result.get("result") or {}
+    rows = list(first.get("data_array") or [])
+    link = first.get("next_chunk_internal_link")
+    while link:
+        async with session.get(f"{host}{link}", headers=auth_headers) as resp:
+            if resp.status != 200:
+                raise Exception(f"SQL Warehouse error ({resp.status}) fetching result chunk: "
+                                f"{(await resp.text())[:2000]}")
+            chunk = await resp.json()
+        rows.extend(chunk.get("data_array") or [])
+        link = chunk.get("next_chunk_internal_link")
+    if (result.get("manifest") or {}).get("truncated"):
+        # INLINE results cap at 25 MiB; past that the warehouse truncates.
+        logger.warning("SQL result truncated by the warehouse (INLINE 25 MiB limit); "
+                       "aggregate or LIMIT the query")
+    result["result"] = {**first, "data_array": rows}
 
 
 async def _poll_statement(session: aiohttp.ClientSession, host: str, auth_headers: dict, statement_id: str) -> dict:
@@ -305,6 +331,12 @@ async def _poll_statement(session: aiohttp.ClientSession, host: str, auth_header
     for _ in range(120):  # up to 2 minutes
         await asyncio.sleep(1)
         async with session.get(url, headers=auth_headers) as resp:
+            if resp.status in (429, 503):  # throttled / briefly unavailable: keep polling
+                continue
+            if resp.status != 200:
+                # Same shape as the submit error, so execute_sql's authz-marker
+                # matching ("(403)") still routes a denial to the SP fallback.
+                raise Exception(f"SQL Warehouse error ({resp.status}): {(await resp.text())[:2000]}")
             result = await resp.json()
             state = result.get("status", {}).get("state", "")
             if state == "SUCCEEDED":
@@ -315,6 +347,12 @@ async def _poll_statement(session: aiohttp.ClientSession, host: str, auth_header
             elif state in ("CANCELED", "CLOSED"):
                 raise Exception(f"SQL query {state.lower()}")
 
+    # Don't leave the statement running on the warehouse after we've given up on it.
+    try:
+        async with session.post(f"{url}/cancel", headers=auth_headers):
+            pass
+    except Exception as e:
+        logger.warning(f"Could not cancel timed-out statement {statement_id}: {e}")
     raise Exception("SQL query timed out after 120 seconds")
 
 

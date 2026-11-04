@@ -65,8 +65,9 @@ export TARGET=dev   # dev (default) | stg | prod — must match the `-t` above;
 export WAREHOUSE_ID=<your_warehouse_id>
 # Per-user history (assessment runs + saved plans) — recommended:
 export USE_LAKEBASE=true
-export LAKEBASE_INSTANCE_NAME=<your-instance>   # an existing Lakebase instance to reuse (leave unset to skip history)
-export LAKEBASE_DATABASE=ontology_readiness     # a dedicated DB created on that instance
+export LAKEBASE_PROJECT=<project-id>            # an existing Lakebase (Autoscaling) project (leave unset to skip history)
+export LAKEBASE_BRANCH=production               # branch on that project (default: production)
+export LAKEBASE_DATABASE=ontology_readiness     # a dedicated DB created on that branch
 # Optional:
 # export ASSESS_CATALOGS="sales,finance"     # restrict scope (default: all non-system catalogs)
 # export GENIE_SPACE_ID=<id>                  # enable the live Genie answer test (pillar 5)
@@ -78,8 +79,8 @@ python3 scripts/post_deploy.py   # requires: pip install "databricks-sdk>=0.36.0
 
 `post_deploy.py` renders `app/app.yml`, grants the **app service principal** read
 access (system schemas + assessed catalogs), and republishes the app. When
-`USE_LAKEBASE=true` it also creates the app's Postgres database on the shared
-Lakebase instance, attaches the `lakebase-db` app resource, and pins the
+`USE_LAKEBASE=true` it also creates the app's Postgres database on the Lakebase
+project branch, attaches the `lakebase-db` (`postgres`) app resource, and pins the
 connection env. Assessment history and generated plans are then persisted
 **per user** (keyed by the `X-Forwarded-Email` identity Databricks Apps inject)
 and survive across sessions. Scores are a deterministic function of the technical
@@ -107,8 +108,7 @@ the **logged-in user**, so the assessment reflects what that user can see. The
 policy lives in `sql_client.execute_sql`:
 
 1. `force_sp=True` → **SP-only override** (no OBO attempt); used for reads the OBO
-   token can't do — the Genie REST API (not covered by the `sql` scope) and
-   Lakebase credential minting.
+   token can't do — listing Genie Agents and Lakebase credential minting.
 2. Otherwise, when a forwarded token is present, the read runs **OBO**; if it
    fails (e.g. the viewer lacks a system-table grant the SP holds) it
    **transparently falls back to the SP** rather than dropping the signal —
@@ -128,13 +128,13 @@ must then hold the read grants. Default is `false` (OBO-first with SP fallback).
 So the SP still needs the grants below to cover the unattended path and the
 fallback; under OBO with a fully-granted viewer the SP need not be granted.
 
-Enabling the scope: `user_api_scopes: [sql]` is declared in `databricks.yml`, but
-`bundle deploy` only applies it on app **create** — on an already-created app set it
-with `databricks apps update <name> --json '{"name":"<name>","user_api_scopes":["sql"],
-"resources":[...]}'` (preserve the warehouse resource). `dashboards.genie` etc. are
-NOT declared, so the app never calls the Genie REST API on the user's behalf — the
-Genie pillar is counted from `system.access.audit` only. `BROWSE` on a catalog is the
-least-privilege grant for metadata-only visibility (viewer or SP).
+Enabling the scopes: `user_api_scopes: [sql, dashboards.genie]` is declared in
+`databricks.yml`, but `bundle deploy` only applies it on app **create**;
+`post_deploy.py` re-asserts it on an existing app with `databricks apps create-update`
+(mask `resources,user_api_scopes`, so other app settings are left alone).
+`dashboards.genie` lets the live Genie answer test run as the viewer; the Genie
+pillar score itself is still counted from `system.access.audit` only. `BROWSE` on a
+catalog is the least-privilege grant for metadata-only visibility (viewer or SP).
 
 `scripts/setup_app_permissions.py` (called by `post_deploy.py`) grants the SP:
 
@@ -225,6 +225,9 @@ Backend tests sit next to code (`app/server/test_*.py`, `app/server/assessment/t
 
 ## Local development
 
+One-shot toolchain (Python 3.11, Node 22, app deps, pytest/ruff/pre-commit): `conda env create -f environment.yml`.
+The Databricks CLI is not on conda; install it with `brew install databricks/tap/databricks`.
+
 ```bash
 # Backend (uses your CLI profile)
 cd app
@@ -239,10 +242,13 @@ cd app/frontend && npm install && npm run dev   # http://localhost:3000
 
 ## Optional: snapshot history (Lakebase)
 
-To trend readiness over time, add a Lakebase instance in `databricks.yml`
-(`database_instances` + a `lakebase-db` app resource, see the commented block),
-set `USE_LAKEBASE=true` before `post_deploy.py`, and uncomment `PGHOST`/`PGDATABASE`
-in `app.yml.template`. The app creates its snapshot table on startup.
+To trend readiness over time, set `USE_LAKEBASE=true` and `LAKEBASE_PROJECT` (an
+existing Lakebase Autoscaling project; Provisioned instances are retired) before
+`post_deploy.py`. It creates the database, attaches the `lakebase-db` resource
+between `bundle deploy` and `bundle run`, and grants the app SP; the app creates
+its tables on startup. A bare `bundle deploy` detaches the resource (it isn't in
+`databricks.yml`), so redeploy code with `databricks apps deploy` or re-run
+`post_deploy.py`.
 
 ## Branding for a customer
 

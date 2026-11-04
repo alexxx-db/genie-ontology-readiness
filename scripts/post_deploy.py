@@ -19,7 +19,8 @@ Usage:
     #   export BRAND_NAME="Acme"
     #   export FORCE_SP=true                         # SP-only mode (never attempt OBO)
     #   export USE_LAKEBASE=true                     # enable per-user history/plans
-    #   export LAKEBASE_INSTANCE_NAME=<instance>     # existing Lakebase instance to reuse
+    #   export LAKEBASE_PROJECT=<project_id>         # existing Lakebase (Autoscaling) project
+    #   export LAKEBASE_BRANCH=production            # branch on that project (default production)
     #   export LAKEBASE_DATABASE=ontology_readiness
     python3 scripts/post_deploy.py
 
@@ -52,14 +53,17 @@ TARGET = os.environ.get("TARGET", "dev")
 # to derive a deterministic fallback app name (prod -> bare, else -<target>) that
 # matches the yaml, so a failed `bundle summary` never silently falls back to the
 # live prod app name for a dev/stg deploy.
-VALID_TARGETS = ("dev", "stg", "prod")
+VALID_TARGETS = ("dev", "stg", "prod", "demo")
 # Placeholder only — main() reassigns this via resolve_app_name(), which resolves
 # the name from the bundle target. An explicit APP_NAME env is IGNORED there (only
 # warned about), never honored, so it cannot redirect this run to another env.
 APP_NAME = os.environ.get("APP_NAME", "genie-ontology-readiness")
 WAREHOUSE_ID = os.environ.get("WAREHOUSE_ID", os.environ.get("DATABRICKS_WAREHOUSE_ID", ""))
 USE_LAKEBASE = os.environ.get("USE_LAKEBASE", "false").lower() == "true"
-LAKEBASE_INSTANCE = os.environ.get("LAKEBASE_INSTANCE_NAME", "")
+# Lakebase Autoscaling (projects/branches/endpoints). Provisioned instances
+# (LAKEBASE_INSTANCE_NAME, the legacy `database` app resource) are retired.
+LAKEBASE_PROJECT = os.environ.get("LAKEBASE_PROJECT", "")
+LAKEBASE_BRANCH = os.environ.get("LAKEBASE_BRANCH", "production")
 LAKEBASE_DATABASE = os.environ.get("LAKEBASE_DATABASE", "ontology_readiness")
 if not re.fullmatch(r"[a-z_][a-z0-9_]*", LAKEBASE_DATABASE):
     sys.exit(f"ERROR: LAKEBASE_DATABASE={LAKEBASE_DATABASE!r} must match [a-z_][a-z0-9_]*")
@@ -93,7 +97,15 @@ def _lakebase_ssl():
     return ctx
 
 # Populated by setup_lakebase() when USE_LAKEBASE is on.
-_LAKEBASE = {"host": "", "sp_client_id": ""}
+_LAKEBASE = {"host": "", "sp_client_id": "", "endpoint": "", "branch": "", "database_path": ""}
+
+# OBO scopes: `sql` for warehouse/UC reads, `dashboards.genie` so the live Genie
+# answer test can run as the viewer (the Genie REST API is outside `sql`).
+USER_API_SCOPES = ["sql", "dashboards.genie"]
+
+# Everything that went wrong without stopping the run; main() turns a non-empty
+# list into "PUBLISHED WITH ERRORS" (exit 3) instead of "RESULT: OK".
+PROBLEMS = []
 
 
 def render_app_yml():
@@ -110,6 +122,10 @@ def render_app_yml():
         if n == 0:
             print(f"  (warning) could not set {name} in app.yml — leaving template default")
 
+    # ATTACH_WAREHOUSE=false: the target attaches no sql-warehouse resource (the
+    # deployer lacks CAN MANAGE on it), so pin the id; reads then run OBO only.
+    if os.environ.get("ATTACH_WAREHOUSE", "true").lower() == "false":
+        text = text.replace("    valueFrom: sql-warehouse", f'    value: "{WAREHOUSE_ID}"', 1)
     set_env("ASSESS_CATALOGS", os.environ.get("ASSESS_CATALOGS", ""))
     set_env("GENIE_SPACE_ID", os.environ.get("GENIE_SPACE_ID", ""))
     set_env("WORKSPACE_ID", _resolve_workspace_id())
@@ -124,7 +140,8 @@ def render_app_yml():
     set_env("LAKEBASE_USER", _LAKEBASE["sp_client_id"])
     set_env("LAKEBASE_DATABASE", LAKEBASE_DATABASE)
     set_env("LAKEBASE_SSL_MODE", LAKEBASE_SSL_MODE)
-    set_env("LAKEBASE_INSTANCE_NAME", LAKEBASE_INSTANCE)
+    set_env("LAKEBASE_ENDPOINT_NAME", _LAKEBASE["endpoint"])
+    set_env("LAKEBASE_INSTANCE_NAME", "")
 
     out.write_text(text)
     print(f"  Rendered {out}")
@@ -152,6 +169,10 @@ def cli_json(*args):
         cmd += ["--profile", PROFILE]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
+        # Show why (expired login, wrong profile, missing permission) instead of
+        # leaving the caller's later "could not read X" as the only clue.
+        err = (r.stderr or r.stdout or "").strip().splitlines()
+        print(f"  (cli) `databricks {' '.join(args[:2])}` failed: {err[-1][:300] if err else r.returncode}")
         return None
     try:
         return json.loads(r.stdout)
@@ -214,33 +235,32 @@ def explain_deploy_failure(app_name, dep_state, dep_message, source_path=""):
 
 
 def update_app(extra_resources=()):
-    """Re-assert the `sql` user scope (OBO) and add any extra resources, preserving
-    the app's existing resources and description. `bundle deploy` only applies
-    user_api_scopes on create, so an app created before the scope existed needs
-    this on every run, Lakebase or not. Returns True on success."""
+    """Re-assert the OBO user scopes and add any extra resources, preserving the
+    app's existing resources. `bundle deploy` only applies user_api_scopes on
+    create, so an app created before a scope existed needs this on every run,
+    Lakebase or not. Uses `apps create-update` with an explicit mask: `apps update`
+    is a full replacement that clears every field it isn't sent (compute size,
+    budget policy, ...). Returns True on success."""
     app = cli_json("apps", "get", APP_NAME)
     if not isinstance(app, dict):
         print(f"  WARNING: could not read app {APP_NAME}; user_api_scopes not asserted")
         return False
-    resources = []
-    for r in app.get("resources", []):
-        item = {"name": r["name"]}
-        for k in ("sql_warehouse", "database", "secret", "serving_endpoint", "job"):
-            if r.get(k) is not None:
-                item[k] = r[k]
-        resources.append(item)
+    # Copy every resource whole: `apps update` replaces the full list, so a
+    # whitelist of types silently drops any other kind (genie_space, uc_securable,
+    # postgres, app, experiment, ...) that someone attached to the app.
+    resources = [dict(r) for r in app.get("resources", [])]
     names = {r["name"] for r in resources}
     resources += [r for r in extra_resources if r["name"] not in names]
-    payload = {"name": APP_NAME, "resources": resources, "user_api_scopes": ["sql"]}
-    if app.get("description"):
-        payload["description"] = app["description"]
-    # Retry: `apps update` can transiently conflict right after `bundle run`.
+    body = {"update_mask": "resources,user_api_scopes",
+            "app": {"name": APP_NAME, "resources": resources, "user_api_scopes": USER_API_SCOPES}}
+    # Retry: an update can transiently conflict right after `bundle deploy`.
     for _ in range(6):
-        if cli_json("apps", "update", APP_NAME, "--json", json.dumps(payload)):
-            print(f"  user_api_scopes: sql   resources: {', '.join(r['name'] for r in resources)}")
+        if cli_json("apps", "create-update", APP_NAME, "--json", json.dumps(body)):
+            print(f"  user_api_scopes: {', '.join(USER_API_SCOPES)}   "
+                  f"resources: {', '.join(r['name'] for r in resources)}")
             return True
         time.sleep(10)
-    print("  WARNING: apps update failed after retries (user_api_scopes / resources not applied)")
+    print("  WARNING: apps create-update failed after retries (user_api_scopes / resources not applied)")
     return False
 
 
@@ -279,137 +299,133 @@ def resolve_app_name():
     return name
 
 
-def _instance(name):
-    for i in (cli_json("database", "list-database-instances") or []):
-        if i.get("name") == name:
-            return i
-    return None
+def _problem(msg):
+    print(f"  ERROR: {msg}")
+    PROBLEMS.append(msg)
 
 
-def _credential(instance):
-    cred = cli_json("database", "generate-database-credential", "--json",
-                    json.dumps({"request_id": "ontology_post_deploy", "instance_names": [instance]}))
+def _credential(endpoint):
+    cred = cli_json("postgres", "generate-database-credential", endpoint)
     return cred.get("token") if isinstance(cred, dict) else None
 
 
-def setup_lakebase():
-    """Create the app's database on the shared instance, attach the lakebase-db
-    resource, and record host + SP client id for app.yml rendering."""
+def _pg_exec(host, endpoint, user, database, statements, ignore=()):
+    """Run statements as the deploying user; return the first unexpected error or None.
+
+    An error whose text contains one of ``ignore`` (e.g. "already exists") is fine."""
     import asyncio
-    if not LAKEBASE_INSTANCE:
-        print("  USE_LAKEBASE=true but LAKEBASE_INSTANCE_NAME is unset. Set it to an existing "
-              "Lakebase instance to enable per-user history. Skipping — history disabled.")
+    import asyncpg
+
+    async def _run():
+        conn = await asyncpg.connect(host=host, port=5432, database=database, user=user,
+                                     password=_credential(endpoint), ssl=_lakebase_ssl())
+        try:
+            for s in statements:
+                try:
+                    await conn.execute(s)
+                except Exception as e:
+                    if not any(i in str(e) for i in ignore):
+                        print(f"  FAIL {s} — {str(e)[:150]}")
+                        return s.split(" TO ")[0]
+        finally:
+            await conn.close()
+
+    try:
+        return asyncio.run(_run())
+    except Exception as e:
+        print(f"  FAIL connecting to {database} on {host} — {str(e)[:150]}")
+        return "connection failed"
+
+
+def setup_lakebase():
+    """Find the project branch's read-write endpoint, create the app's database on
+    it, and record what render_app_yml() and attach_lakebase() need."""
+    if not LAKEBASE_PROJECT:
+        if os.environ.get("LAKEBASE_INSTANCE_NAME"):
+            _problem("LAKEBASE_INSTANCE_NAME is set but Provisioned Lakebase is retired; set "
+                     "LAKEBASE_PROJECT (and LAKEBASE_BRANCH) to the Autoscaling project. History disabled.")
+        else:
+            _problem("USE_LAKEBASE=true but LAKEBASE_PROJECT is unset. History disabled.")
         return
     try:
         import asyncpg  # noqa: F401
     except ImportError:
-        print("  ERROR: asyncpg not installed (pip install asyncpg). Skipping Lakebase — history disabled.")
+        _problem("asyncpg not installed (pip install asyncpg). History disabled.")
         return
 
-    print(f"\n[Lakebase] Reusing instance '{LAKEBASE_INSTANCE}', database '{LAKEBASE_DATABASE}'")
-    inst = _instance(LAKEBASE_INSTANCE)
-    waited = 0
-    while (not inst or inst.get("state") != "AVAILABLE") and waited < MAX_WAIT:
-        print(f"  waiting for instance AVAILABLE (state={inst.get('state') if inst else 'missing'})...")
-        time.sleep(15); waited += 15
-        inst = _instance(LAKEBASE_INSTANCE)
-    if not inst or inst.get("state") != "AVAILABLE":
-        print("  ERROR: Lakebase instance not AVAILABLE — skipping (history disabled).")
+    branch = f"projects/{LAKEBASE_PROJECT}/branches/{LAKEBASE_BRANCH}"
+    print(f"\n[Lakebase] Branch '{branch}', database '{LAKEBASE_DATABASE}'")
+    endpoints = cli_json("postgres", "list-endpoints", branch) or []
+    rw = next((e for e in endpoints if isinstance(e, dict)
+               and (e.get("status") or {}).get("endpoint_type") == "ENDPOINT_TYPE_READ_WRITE"), None)
+    host = ((rw or {}).get("status") or {}).get("hosts", {}).get("host", "")
+    if not host:
+        _problem(f"no read-write endpoint with a host on {branch}. History disabled.")
         return
-    host = inst["read_write_dns"]
-    _LAKEBASE["host"] = host
-    print(f"  host: {host}")
+    print(f"  endpoint: {rw['name']}   host: {host}")
 
     me = cli_json("current-user", "me")
-    user_email = me.get("userName", "") if isinstance(me, dict) else ""
+    user = me.get("userName", "") if isinstance(me, dict) else ""
     app = cli_json("apps", "get", APP_NAME)
     sp = app.get("service_principal_client_id", "") if isinstance(app, dict) else ""
-    _LAKEBASE["sp_client_id"] = sp
     if not sp:
-        print("  WARNING: could not resolve app service principal client id yet.")
+        _problem("could not resolve the app service principal. History disabled.")
+        return
 
-    async def _provision():
-        import asyncpg
-        token = _credential(LAKEBASE_INSTANCE)
-        # 1. create the database (idempotent)
-        conn = await asyncpg.connect(host=host, port=5432, database="postgres",
-                                     user=user_email, password=token, ssl=_lakebase_ssl())
-        try:
-            await conn.execute(f'CREATE DATABASE {LAKEBASE_DATABASE}')
-            print(f"  created database {LAKEBASE_DATABASE}")
-        except Exception as e:
-            print(f"  database {LAKEBASE_DATABASE}: {'exists' if 'already exists' in str(e) else e}")
-        finally:
-            await conn.close()
-
-    asyncio.run(_provision())
-    _LAKEBASE["user_email"] = user_email
+    # CREATE DATABASE is idempotent here; the branch then lists it as a database
+    # resource, whose path the app's `postgres` resource needs.
+    err = _pg_exec(host, rw["name"], user, "databricks_postgres",
+                   [f"CREATE DATABASE {LAKEBASE_DATABASE}"], ignore=("already exists",))
+    if err:
+        _problem(f"creating database {LAKEBASE_DATABASE}: {err}. History disabled.")
+        return
+    db_path = ""
+    for _ in range(6):  # registration of a SQL-created database can lag briefly
+        dbs = cli_json("postgres", "list-databases", branch) or []
+        db_path = next((d["name"] for d in dbs if isinstance(d, dict)
+                        and (d.get("status") or {}).get("postgres_database") == LAKEBASE_DATABASE), "")
+        if db_path:
+            break
+        time.sleep(10)
+    if not db_path:
+        _problem(f"database {LAKEBASE_DATABASE} not listed on {branch}. History disabled.")
+        return
+    print(f"  database resource: {db_path}")
+    _LAKEBASE.update(host=host, sp_client_id=sp, endpoint=rw["name"], branch=branch,
+                     database_path=db_path, user_email=user)
 
 
 def attach_lakebase():
-    """Attach the lakebase-db resource, grant the app SP, and restart the app.
+    """Attach the lakebase-db `postgres` resource and grant the app SP on the history DB.
 
-    Runs AFTER `bundle deploy`/`run`, because `bundle deploy` reconciles the app's
-    resources from databricks.yml (which intentionally omits lakebase-db) and would
-    otherwise strip it. Pinned LAKEBASE_* env stays in app.yml; the resource
-    provides the SP's Postgres role + network path, so we restart to reconnect.
+    Runs AFTER `bundle deploy` (which reconciles the app's resources from
+    databricks.yml, where lakebase-db is intentionally absent, and so strips it)
+    and BEFORE `bundle run`, so the single deployment `bundle run` makes starts
+    with the resource and grants already in place. Failures land in PROBLEMS.
     """
-    import asyncio
-    host = _LAKEBASE.get("host")
-    sp = _LAKEBASE.get("sp_client_id")
-    user_email = _LAKEBASE.get("user_email", "")
-    if not host:
-        return True
-    print("\n[Lakebase] Attaching lakebase-db resource (post-publish)")
-    ok = update_app([{
+    print("\n[Lakebase] Attaching lakebase-db resource")
+    if not update_app([{
         "name": "lakebase-db",
-        "database": {"instance_name": LAKEBASE_INSTANCE,
-                     "database_name": LAKEBASE_DATABASE,
+        "postgres": {"branch": _LAKEBASE["branch"], "database": _LAKEBASE["database_path"],
                      "permission": "CAN_CONNECT_AND_CREATE"},
-    }])
-
-    # Grant the app SP full DML on the history objects. Schema USAGE/CREATE alone
-    # is NOT enough when the tables/sequences already exist owned by another role
-    # (e.g. the deploying user) — the SP then gets "permission denied". Granting
-    # ALL on existing tables + sequences plus default privileges covers both the
-    # pre-existing case and anything created later. Run as the owning user.
-    if sp:
-        grants = [
-            f'GRANT USAGE, CREATE ON SCHEMA public TO "{sp}"',
-            f'GRANT ALL ON ALL TABLES IN SCHEMA public TO "{sp}"',
-            f'GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO "{sp}"',
-            f'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO "{sp}"',
-            f'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO "{sp}"',
-        ]
-        async def _grant():
-            import asyncpg
-            token = _credential(LAKEBASE_INSTANCE)
-            conn = await asyncpg.connect(host=host, port=5432, database=LAKEBASE_DATABASE,
-                                         user=user_email, password=token, ssl=_lakebase_ssl())
-            try:
-                for g in grants:
-                    await conn.execute(g)
-                print(f"  granted schema + table + sequence privileges to app SP ({sp[:12]}...)")
-            except Exception as e:
-                print(f"  WARNING: grant skipped ({str(e)[:120]})")
-            finally:
-                await conn.close()
-        try:
-            asyncio.run(_grant())
-        except Exception as e:
-            print(f"  WARNING: grant step failed: {str(e)[:120]}")
-
-    # Restart the app so its lifespan re-runs init_pool with the resource present.
-    app = cli_json("apps", "get", APP_NAME)
-    app_path = ""
-    if isinstance(app, dict):
-        app_path = (app.get("active_deployment") or {}).get("source_code_path", "")
-    if app_path:
-        ok = cli("apps", "deploy", APP_NAME, "--source-code-path", app_path, check=False) == 0 and ok
+    }]):
+        _problem("attaching the lakebase-db resource failed")
+        return
+    # The resource creates the SP's Postgres role. Schema USAGE/CREATE alone is not
+    # enough when tables already exist owned by another role (e.g. the deploying
+    # user), so grant on existing tables + sequences plus default privileges.
+    sp = '"' + _LAKEBASE["sp_client_id"].replace('"', '""') + '"'
+    err = _pg_exec(_LAKEBASE["host"], _LAKEBASE["endpoint"], _LAKEBASE["user_email"], LAKEBASE_DATABASE, [
+        f"GRANT USAGE, CREATE ON SCHEMA public TO {sp}",
+        f"GRANT ALL ON ALL TABLES IN SCHEMA public TO {sp}",
+        f"GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO {sp}",
+        f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO {sp}",
+        f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO {sp}",
+    ])
+    if err:
+        _problem(f"granting the app SP on {LAKEBASE_DATABASE}: {err}")
     else:
-        print("  WARNING: could not resolve app source path to restart; the app may need a manual redeploy.")
-        ok = False
-    return ok
+        print("  granted schema + table + sequence privileges to the app SP")
 
 
 def main():
@@ -419,6 +435,13 @@ def main():
         sys.exit(1)
     if TARGET not in VALID_TARGETS:
         print(f"ERROR: TARGET={TARGET!r} is not a known bundle target {VALID_TARGETS}.")
+        sys.exit(1)
+    # The bundle flow ships the prebuilt frontend (no package.json at the app root,
+    # so the Apps runtime builds nothing). Without dist the deploy "succeeds" and
+    # the app serves only the "Frontend not built yet" JSON.
+    if not (APP_DIR / "frontend" / "dist" / "index.html").exists():
+        print("ERROR: app/frontend/dist is missing. Build it first:\n"
+              "  cd app/frontend && npm ci && npm run build && cd ../..")
         sys.exit(1)
 
     print("=" * 60)
@@ -459,6 +482,15 @@ def main():
         print(f"\nFAILED: `bundle deploy` exited {deploy_rc}; nothing was published. "
               f"Fix the error above and re-run.")
         sys.exit(deploy_rc)
+
+    # Between `bundle deploy` (which strips lakebase-db and only sets
+    # user_api_scopes on create) and `bundle run`, so the one deployment below
+    # starts with the scope, the resource and its grants in place.
+    if USE_LAKEBASE and _LAKEBASE["host"]:
+        attach_lakebase()
+    elif not update_app():
+        PROBLEMS.append("user_api_scopes (OBO)")
+
     run_rc = cli("bundle", "run", "ontology_readiness", "-t", TARGET, *var_args, check=False)
 
     # `bundle run` exits non-zero both when the app deployment itself fails and
@@ -474,22 +506,8 @@ def main():
                   f"If the app exists outside target '{TARGET}' state, redeploy its code with "
                   f"`databricks apps deploy {APP_NAME}`.")
 
-    # Attach Lakebase AFTER publishing so `bundle deploy` doesn't strip the resource.
-    # Still done on a failed publish: the resource binding is independent of the
-    # code deployment, and the operator's next `apps deploy` then starts with it.
-    problems = []
-    if USE_LAKEBASE and _LAKEBASE["host"]:
-        if not attach_lakebase():
-            problems.append("Lakebase attach/redeploy")
-        # attach_lakebase() redeploys, so the live state may have changed either way.
-        # A redeploy of the *old* source path can succeed after `bundle run` failed;
-        # run_rc stays in the condition so that never reads as "new code published".
-        app_state, dep_state, dep_message, url, source_path = deployment_status(APP_NAME)
-        publish_failed = run_rc != 0 or dep_state == "FAILED" or app_state == "UNAVAILABLE"
-    elif not update_app():
-        problems.append("user_api_scopes (OBO)")
     if grants_rc != 0:
-        problems.append("SP grants")
+        PROBLEMS.append("SP grants")
 
     print("\n" + "=" * 60)
     if publish_failed:
@@ -498,8 +516,8 @@ def main():
         print(f"        {dep_message}" if dep_message else "")
         print(f"URL (will 503 until a deployment succeeds): {url}" if url else "")
         sys.exit(2)
-    if problems:
-        print(f"RESULT: PUBLISHED WITH ERRORS ({', '.join(problems)})   app={APP_NAME}   "
+    if PROBLEMS:
+        print(f"RESULT: PUBLISHED WITH ERRORS ({'; '.join(PROBLEMS)})   app={APP_NAME}   "
               f"deployment={dep_state or '?'}")
         print(f"URL: {url}" if url else "")
         sys.exit(3)

@@ -25,12 +25,6 @@ variables:
   genie_space_id:
     description: "Optional Genie Agent ID to enable the live answer-quality test (pillar 5)"
     default: ""
-  lakebase_instance_name:
-    description: "Lakebase instance that hosts this app's per-user history DB (the app gets its own database on it). Only needed when USE_LAKEBASE=true. Leave empty to let post_deploy.py skip history persistence; set to an existing instance name to reuse it."
-    default: ""
-  lakebase_database:
-    description: "Lakebase PostgreSQL database name (created on the instance above by post_deploy.py)"
-    default: ontology_readiness
 
 resources:
   apps:
@@ -53,26 +47,27 @@ resources:
       # app SP, so it inherits their catalog access. Requires the workspace admin
       # to enable user authorization (Public Preview). The app degrades to the SP
       # when no user token is forwarded. `sql` covers warehouse/UC reads.
+      # `dashboards.genie` lets the live Genie answer test run as the viewer (the
+      # Genie REST API is outside `sql`).
       # (iam.current-user:read / iam.access-control:read are auto-added defaults —
       # don't list them here; they aren't settable user_api_scopes.)
-      # NOTE: bundle deploy sets user_api_scopes on app *create*; to add it to an
-      # already-created app, run: databricks apps update <name> --json '{... "user_api_scopes":["sql"] ...}'.
+      # NOTE: bundle deploy sets user_api_scopes on app *create*; post_deploy.py
+      # re-asserts them on an existing app with `apps create-update`.
       user_api_scopes:
         - sql
-      resources:
-        - name: sql-warehouse
-          sql_warehouse:
-            id: ${var.warehouse_id}
-            permission: CAN_USE
+        - dashboards.genie
+      # sql-warehouse is attached per target (below): target resource lists
+      # merge with the base, so a base entry can't be dropped by the demo target.
       # NOTE: read grants for the app service principal (system schemas + target
       # catalogs) are applied by scripts/post_deploy.py after the SP exists.
       #
-      # Per-user assessment/plan history is persisted in Lakebase. There is no
-      # database_instances block here on purpose: when USE_LAKEBASE=true,
-      # post_deploy.py creates a dedicated database on the existing Lakebase
-      # instance named by ${var.lakebase_instance_name} (LAKEBASE_INSTANCE_NAME)
-      # and attaches the 'lakebase-db' app resource. Leaving the instance name
-      # empty keeps the app stateless.
+      # Per-user assessment/plan history is persisted in Lakebase (Autoscaling).
+      # The 'lakebase-db' resource is NOT declared here on purpose, so history
+      # stays optional: when USE_LAKEBASE=true, post_deploy.py creates a dedicated
+      # database on the existing project branch named by LAKEBASE_PROJECT /
+      # LAKEBASE_BRANCH and attaches it after `bundle deploy` (which strips it).
+      # A bare `bundle deploy` on a live app therefore detaches history until the
+      # next post_deploy.py run.
 
 targets:
   # Each environment is its OWN target, so it gets its OWN bundle/Terraform state
@@ -96,13 +91,52 @@ targets:
       apps:
         ontology_readiness:
           name: genie-ontology-readiness-dev
+          resources:
+            - name: sql-warehouse
+              sql_warehouse:
+                id: ${var.warehouse_id}
+                permission: CAN_USE
   stg:
     resources:
       apps:
         ontology_readiness:
           name: genie-ontology-readiness-stg
+          resources:
+            - name: sql-warehouse
+              sql_warehouse:
+                id: ${var.warehouse_id}
+                permission: CAN_USE
   prod:
     resources:
       apps:
         ontology_readiness:
           name: genie-ontology-readiness
+          resources:
+            - name: sql-warehouse
+              sql_warehouse:
+                id: ${var.warehouse_id}
+                permission: CAN_USE
+  # Personal demo: its own app plus a bundle-owned schema + volume in `pubsec`,
+  # attached as the app's uc_securable. No sql-warehouse resource (attaching one
+  # needs CAN MANAGE on the shared warehouse): run post_deploy.py with
+  # ATTACH_WAREHOUSE=false so app.yml pins the id and reads run as the viewer.
+  demo:
+    resources:
+      schemas:
+        gor_demo:
+          catalog_name: pubsec
+          name: genie_ontology_readiness
+      volumes:
+        app_artifacts:
+          catalog_name: ${resources.schemas.gor_demo.catalog_name}
+          schema_name: ${resources.schemas.gor_demo.name}
+          name: app_artifacts
+      apps:
+        ontology_readiness:
+          name: genie-ontology-readiness-demo
+          resources:
+            - name: app-artifacts
+              uc_securable:
+                securable_type: VOLUME
+                securable_full_name: ${resources.volumes.app_artifacts.id}
+                permission: READ_VOLUME

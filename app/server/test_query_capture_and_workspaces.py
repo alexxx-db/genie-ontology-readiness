@@ -69,3 +69,82 @@ class WorkspacesRouteTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResultChunkingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_follows_every_chunk_link(self):
+        chunks = {
+            "/c/1": {"data_array": [["b"]], "next_chunk_internal_link": "/c/2"},
+            "/c/2": {"data_array": [["c"]]},
+        }
+
+        class Resp:
+            def __init__(self, body):
+                self.status, self._body = 200, body
+
+            async def json(self):
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+        class Session:
+            def get(self, url, headers=None):
+                return Resp(chunks[url.removeprefix("https://h")])
+
+        result = {
+            "manifest": {"schema": {"columns": [{"name": "x"}]}},
+            "result": {"data_array": [["a"]], "next_chunk_internal_link": "/c/1"},
+        }
+        await sql_client._fetch_remaining_chunks(Session(), "https://h", {}, result)
+        self.assertEqual(sql_client._parse_result(result), [{"x": "a"}, {"x": "b"}, {"x": "c"}])
+
+
+class _Resp:
+    def __init__(self, status, body=None):
+        self.status, self._body = status, body or {}
+
+    async def json(self):
+        return self._body
+
+    async def text(self):
+        return "denied"
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+class PollStatementTest(unittest.IsolatedAsyncioTestCase):
+    async def test_http_error_keeps_authz_marker(self):
+        class Session:
+            def get(self, url, headers=None):
+                return _Resp(403)
+
+        with patch.object(sql_client.asyncio, "sleep", AsyncMock()):
+            with self.assertRaises(Exception) as ctx:
+                await sql_client._poll_statement(Session(), "https://h", {}, "s1")
+        self.assertIn("(403)", str(ctx.exception))
+        self.assertTrue(sql_client._is_authz_error(ctx.exception))  # SP fallback still applies
+
+    async def test_throttling_retries_then_timeout_cancels(self):
+        posts = []
+
+        class Session:
+            def get(self, url, headers=None):
+                return _Resp(429)
+
+            def post(self, url, headers=None):
+                posts.append(url)
+                return _Resp(200)
+
+        with patch.object(sql_client.asyncio, "sleep", AsyncMock()):
+            with self.assertRaises(Exception) as ctx:
+                await sql_client._poll_statement(Session(), "https://h", {}, "s1")
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertEqual(posts, ["https://h/api/2.0/sql/statements/s1/cancel"])

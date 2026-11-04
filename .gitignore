@@ -27,3 +27,14 @@ docs/screenshots/
 # Screen-recording sources (only the generated GIFs are committed)
 *.mov
 .DS_Store
+# Databricks AI Dev Kit: per-agent skill installs (local tooling, not project code)
+.ai-dev-kit/
+.agents/
+.cursor/
+.gemini/
+.github/skills/
+.kiro/
+.opencode/
+.windsurf/
+.claude/skills/
+GEMINI.md

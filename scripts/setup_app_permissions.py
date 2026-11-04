@@ -27,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 # Reuse the app's git-tag version resolver (dependency-light — stdlib only) so
@@ -116,7 +117,14 @@ def main():
         label = stmt.split(" ON ")[0].replace("GRANT ", "")
         target = stmt.split(" ON ", 1)[1].split(" TO ")[0] if " ON " in stmt else ""
         try:
-            res = w.statement_execution.execute_statement(warehouse_id=wh_id, statement=stmt, wait_timeout="30s")
+            res = w.statement_execution.execute_statement(warehouse_id=wh_id, statement=stmt, wait_timeout="50s")
+            # A stopped warehouse can take minutes to start; the 50s inline wait then
+            # returns PENDING while the GRANT keeps running server-side. Poll to the
+            # real outcome instead of reporting a grant that later succeeds as FAIL.
+            deadline = time.time() + 600
+            while res.status.state.value in ("PENDING", "RUNNING") and time.time() < deadline:
+                time.sleep(5)
+                res = w.statement_execution.get_statement(res.statement_id)
             state = res.status.state.value
             if state == "SUCCEEDED":
                 print(f"  OK   {label} ON {target}")

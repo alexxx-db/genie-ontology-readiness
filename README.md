@@ -88,7 +88,7 @@ notebook inside the workspace:
 2. Open [`notebooks/install.py`](notebooks/install.py) from the Git folder and attach
    it to **Serverless** compute.
 3. Set the widgets (`warehouse_id` defaults to the first warehouse you can see; set
-   `lakebase_instance_name` to an existing Lakebase instance for per-user history)
+   `lakebase_project` to an existing Lakebase Autoscaling project for per-user history)
    and click **Run all**.
 
 The notebook creates or reuses the app, applies the same service-principal grants as
@@ -136,8 +136,9 @@ defaults to **on-behalf-of-user (OBO)** with an automatic **SP fallback**:
   present (also local dev). With no forwarded token every read runs as the app
   **service principal (SP)**, so the SP must hold the grants below.
 
-A few reads are **always** the SP (they can't run OBO): the Genie REST API (not
-covered by the `sql` user scope) and Lakebase credential minting.
+A few reads are **always** the SP (they can't run OBO): listing Genie Agents and
+Lakebase credential minting. The live Genie answer test runs as the viewer through
+the `dashboards.genie` user scope.
 
 ### Who needs what
 

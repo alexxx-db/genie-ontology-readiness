@@ -6,10 +6,10 @@
 # MAGIC terminal, Node.js, or the Databricks CLI. It does the same work as the
 # MAGIC `bundle deploy` + `scripts/post_deploy.py` flow in the README:
 # MAGIC
-# MAGIC 1. Creates (or reuses) the Databricks App with the SQL warehouse resource and the `sql` user scope.
+# MAGIC 1. Creates (or reuses) the Databricks App with the SQL warehouse resource and the `sql` + `dashboards.genie` user scopes.
 # MAGIC 2. Stages the `app/` source into your workspace folder and renders `app.yml`.
 # MAGIC 3. Grants the app service principal read access (system schemas + assessed catalogs).
-# MAGIC 4. Optionally provisions per-user history on an existing Lakebase instance.
+# MAGIC 4. Optionally provisions per-user history on an existing Lakebase (Autoscaling) project.
 # MAGIC 5. Deploys the app. The **frontend is built by the Databricks Apps runtime** (`npm ci && npm run build`), so nothing is built locally.
 # MAGIC
 # MAGIC **How to use**
@@ -22,13 +22,13 @@
 # MAGIC - [ ] A SQL warehouse you have `CAN USE` on.
 # MAGIC - [ ] To grant the app service principal read access you must be able to `GRANT` on the `system` schemas and the assessed catalogs (metastore admin, or catalog owner). Failed grants are reported, not fatal; see the README "Permissions required" table.
 # MAGIC - [ ] Optional: **user authorization** (on-behalf-of-user, Public Preview) enabled by a workspace admin, so assessments run as the viewing user.
-# MAGIC - [ ] Optional: an existing **Lakebase** instance for per-user assessment/plan history.
+# MAGIC - [ ] Optional: an existing **Lakebase** (Autoscaling) project for per-user assessment/plan history.
 # MAGIC
 # MAGIC Re-running the notebook is safe: it reuses the app, re-stages the source, re-applies grants and redeploys.
 
 # COMMAND ----------
 
-# MAGIC %pip install --quiet "databricks-sdk~=0.138.0" "asyncpg~=0.31.0"
+# MAGIC %pip install --quiet "databricks-sdk~=0.146.0" "asyncpg~=0.31.0"
 
 # COMMAND ----------
 
@@ -42,7 +42,8 @@ dbutils.widgets.text("assess_catalogs", "", "Catalogs to assess (comma-separated
 dbutils.widgets.text("genie_space_id", "", "Genie Agent ID for the answer test (optional)")
 dbutils.widgets.text("brand_name", "Databricks", "Brand name")
 dbutils.widgets.dropdown("force_sp", "false", ["false", "true"], "SP-only mode (FORCE_SP)")
-dbutils.widgets.text("lakebase_instance_name", "", "Existing Lakebase instance (optional)")
+dbutils.widgets.text("lakebase_project", "", "Existing Lakebase project ID (optional)")
+dbutils.widgets.text("lakebase_branch", "production", "Lakebase branch")
 dbutils.widgets.text("lakebase_database", "ontology_readiness", "Lakebase database")
 
 # COMMAND ----------
@@ -57,6 +58,7 @@ from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service import apps as apps_svc
+from databricks.sdk.service import postgres as pg_svc
 
 
 def find_repo_root(start: Path) -> Path:
@@ -81,7 +83,7 @@ from server.user_agent import PRODUCT_NAME, git_version, resolve_version  # noqa
 
 cfg = {name: dbutils.widgets.get(name).strip() for name in (
     "app_name", "warehouse_id", "assess_catalogs", "genie_space_id",
-    "brand_name", "force_sp", "lakebase_instance_name", "lakebase_database",
+    "brand_name", "force_sp", "lakebase_project", "lakebase_branch", "lakebase_database",
 )}
 if not re.fullmatch(r"[a-z0-9-]{2,30}", cfg["app_name"]):
     raise ValueError("app_name must be 2-30 characters of lowercase letters, numbers and dashes.")
@@ -93,6 +95,13 @@ STAGE_DIR = f"/Workspace/Users/{me}/.genie-ontology-readiness/{cfg['app_name']}"
 
 def step(message: str) -> None:
     print(f"\n==> {message}", flush=True)
+
+
+# Everything that went wrong without stopping the install; the last cell fails the
+# run when this is non-empty, so a partial install never reads as a clean one.
+PROBLEMS: list[str] = []
+# `dashboards.genie` lets the live Genie answer test run as the viewer.
+USER_API_SCOPES = ["sql", "dashboards.genie"]
 
 
 print(f"Repo root:    {REPO_ROOT}")
@@ -136,20 +145,18 @@ def get_app_or_none(name: str):
 
 def set_app_resources(extra: list | None = None) -> apps_svc.App:
     """Point the app at the warehouse (+ any extra resources) and (re)assert the
-    `sql` user scope. Other existing resources are preserved."""
+    OBO user scopes. Other existing resources are preserved. `create_update` with
+    a mask, because `apps.update` replaces the whole app and clears what it isn't sent."""
     current = w.apps.get(cfg["app_name"])
     keep_names = {"sql-warehouse", *(r.name for r in (extra or []))}
     resources = [r for r in (current.resources or []) if r.name not in keep_names]
     resources += [WAREHOUSE_RESOURCE, *(extra or [])]
-    return w.apps.update(
-        name=cfg["app_name"],
-        app=apps_svc.App(
-            name=cfg["app_name"],
-            description=current.description or APP_DESCRIPTION,
-            resources=resources,
-            user_api_scopes=["sql"],
-        ),
+    w.apps.create_update_and_wait(
+        cfg["app_name"],
+        "resources,user_api_scopes",
+        app=apps_svc.App(name=cfg["app_name"], resources=resources, user_api_scopes=USER_API_SCOPES),
     )
+    return w.apps.get(cfg["app_name"])
 
 
 step(f"Creating or reusing app '{cfg['app_name']}'")
@@ -160,7 +167,7 @@ if app is None:
             name=cfg["app_name"],
             description=APP_DESCRIPTION,
             resources=[WAREHOUSE_RESOURCE],
-            user_api_scopes=["sql"],
+            user_api_scopes=USER_API_SCOPES,
         ),
     )
     print("  created")
@@ -241,15 +248,17 @@ grant_results += grant_all([
 
 failed_grants = grant_results.count(False)
 print(f"\n  {len(grant_results) - failed_grants} grants applied, {failed_grants} failed")
+if failed_grants:
+    PROBLEMS.append(f"{failed_grants} service-principal grant(s) failed (see the FAIL lines above)")
 
 # COMMAND ----------
 
 # MAGIC %md
 # MAGIC ## 3. (Optional) Per-user history on Lakebase
 # MAGIC
-# MAGIC Runs only when `lakebase_instance_name` is set. Creates a dedicated database on
-# MAGIC that **existing** instance, attaches it to the app as the `lakebase-db`
-# MAGIC resource, and grants the app service principal on it (mirrors
+# MAGIC Runs only when `lakebase_project` is set. Creates a dedicated database on that
+# MAGIC **existing** Lakebase (Autoscaling) project branch, attaches it to the app as the
+# MAGIC `lakebase-db` resource, and grants the app service principal on it (mirrors
 # MAGIC `post_deploy.py`).
 
 # COMMAND ----------
@@ -258,7 +267,7 @@ import asyncio
 import ssl
 import threading
 
-LAKEBASE = {"host": "", "user": ""}
+LAKEBASE = {"host": "", "user": "", "endpoint": ""}
 
 
 def run_async(coro):
@@ -279,46 +288,68 @@ def run_async(coro):
     return out.get("result")
 
 
-async def lakebase_exec(host: str, database: str, statements: list[str]) -> None:
+async def lakebase_exec(host: str, endpoint: str, database: str, statements: list[str],
+                        ignore: tuple = ()) -> list[str]:
+    """Run statements as you; return the failures (errors containing `ignore` are fine)."""
     import asyncpg
 
-    token = w.database.generate_database_credential(
-        request_id="ontology_notebook_install", instance_names=[cfg["lakebase_instance_name"]]
-    ).token
+    token = w.postgres.generate_database_credential(endpoint=endpoint).token
     conn = await asyncpg.connect(
         host=host, port=5432, database=database, user=me, password=token,
         ssl=ssl.create_default_context(),
     )
+    failures = []
     try:
         for statement in statements:
             try:
                 await conn.execute(statement)
                 print(f"  OK   {statement}")
             except Exception as e:
-                print(f"  SKIP {statement} — {str(e)[:150]}")
+                if any(i in str(e) for i in ignore):
+                    print(f"  OK   {statement} ({str(e)[:80]})")
+                else:
+                    print(f"  FAIL {statement} — {str(e)[:150]}")
+                    failures.append(statement)
     finally:
         await conn.close()
+    return failures
 
 
-if cfg["lakebase_instance_name"]:
-    instance_name, database = cfg["lakebase_instance_name"], cfg["lakebase_database"]
+if cfg["lakebase_project"]:
+    database = cfg["lakebase_database"]
     if not re.fullmatch(r"[a-z_][a-z0-9_]*", database):
         raise ValueError("lakebase_database must be a lowercase Postgres identifier (letters, digits, _).")
-    step(f"Provisioning database '{database}' on Lakebase instance '{instance_name}'")
-    instance = w.database.get_database_instance(instance_name)
-    if instance.state is None or instance.state.value != "AVAILABLE":
-        raise RuntimeError(f"Lakebase instance '{instance_name}' is not AVAILABLE (state={instance.state}).")
-    host = instance.read_write_dns
-    run_async(lakebase_exec(host, "postgres", [f"CREATE DATABASE {database}"]))
+    branch = f"projects/{cfg['lakebase_project']}/branches/{cfg['lakebase_branch'] or 'production'}"
+    step(f"Provisioning database '{database}' on {branch}")
+    rw = next((e for e in w.postgres.list_endpoints(branch)
+               if e.status and e.status.endpoint_type == pg_svc.EndpointType.ENDPOINT_TYPE_READ_WRITE), None)
+    host = rw.status.hosts.host if rw and rw.status.hosts else ""
+    if not host:
+        raise RuntimeError(f"No read-write endpoint with a host on {branch}.")
+    if run_async(lakebase_exec(host, rw.name, "databricks_postgres",
+                               [f"CREATE DATABASE {database}"], ignore=("already exists",))):
+        raise RuntimeError(f"Could not create database '{database}' on {branch} (see FAIL above).")
+
+    # The app's `postgres` resource needs the database's resource path; a database
+    # created over SQL shows up in list_databases shortly after.
+    db_path = ""
+    for _ in range(6):
+        db_path = next((d.name for d in w.postgres.list_databases(branch)
+                        if d.status and d.status.postgres_database == database), "")
+        if db_path:
+            break
+        time.sleep(10)
+    if not db_path:
+        raise RuntimeError(f"Database '{database}' is not listed on {branch}; re-run in a minute.")
 
     step("Attaching the lakebase-db resource to the app")
     set_app_resources(extra=[
         apps_svc.AppResource(
             name="lakebase-db",
-            database=apps_svc.AppResourceDatabase(
-                instance_name=instance_name,
-                database_name=database,
-                permission=apps_svc.AppResourceDatabaseDatabasePermission.CAN_CONNECT_AND_CREATE,
+            postgres=apps_svc.AppResourcePostgres(
+                branch=branch,
+                database=db_path,
+                permission=apps_svc.AppResourcePostgresPostgresPermission.CAN_CONNECT_AND_CREATE,
             ),
         )
     ])
@@ -327,16 +358,17 @@ if cfg["lakebase_instance_name"]:
     # The resource above creates the SP's Postgres role. Schema + table grants
     # cover tables a previous install (or another user) already created.
     sp_role = '"' + SP_CLIENT_ID.replace('"', '""') + '"'
-    run_async(lakebase_exec(host, database, [
+    if run_async(lakebase_exec(host, rw.name, database, [
         f"GRANT USAGE, CREATE ON SCHEMA public TO {sp_role}",
         f"GRANT ALL ON ALL TABLES IN SCHEMA public TO {sp_role}",
         f"GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO {sp_role}",
         f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO {sp_role}",
         f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO {sp_role}",
-    ]))
-    LAKEBASE.update(host=host, user=SP_CLIENT_ID)
+    ])):
+        PROBLEMS.append("Lakebase grants to the app service principal failed; history may not save")
+    LAKEBASE.update(host=host, user=SP_CLIENT_ID, endpoint=rw.name)
 else:
-    print("lakebase_instance_name is empty; skipping Lakebase (the app runs stateless, no saved history).")
+    print("lakebase_project is empty; skipping Lakebase (the app runs stateless, no saved history).")
 
 # COMMAND ----------
 
@@ -362,7 +394,7 @@ Path(STAGE_DIR, "package.json").write_text(
     '  "name": "genie-ontology-readiness-app",\n'
     '  "private": true,\n'
     '  "scripts": {\n'
-    '    "build": "cd frontend && npm ci --no-audit --no-fund && npm run build"\n'
+    '    "build": "cd frontend && npm ci --include=dev --no-audit --no-fund && npm run build"\n'
     '  }\n'
     '}\n'
 )
@@ -390,7 +422,8 @@ for name, value in {
     "LAKEBASE_HOST": LAKEBASE["host"],
     "LAKEBASE_USER": LAKEBASE["user"],
     "LAKEBASE_DATABASE": cfg["lakebase_database"],
-    "LAKEBASE_INSTANCE_NAME": cfg["lakebase_instance_name"] if use_lakebase else "",
+    "LAKEBASE_ENDPOINT_NAME": LAKEBASE["endpoint"],
+    "LAKEBASE_INSTANCE_NAME": "",
 }.items():
     app_yml = set_env(app_yml, name, value)
 Path(STAGE_DIR, "app.yml").write_text(app_yml)
@@ -422,9 +455,14 @@ deployment = w.apps.deploy_and_wait(
 print(f"  deployment {deployment.deployment_id}: {deployment.status.state.value} — {deployment.status.message}")
 
 app = w.apps.get(cfg["app_name"])
+problems_html = "".join(f"<li>{p}</li>" for p in PROBLEMS)
 displayHTML(
-    f"<h3>Genie Ontology Readiness is deployed</h3>"
+    f"<h3>Genie Ontology Readiness is deployed{' with errors' if PROBLEMS else ''}</h3>"
     f"<p>Open the app: <a href='{app.url}' target='_blank'>{app.url}</a></p>"
     f"<p>Service principal grants: {len(grant_results) - failed_grants} applied, {failed_grants} failed. "
     f"Per-user history: {'enabled' if use_lakebase else 'disabled'}.</p>"
+    + (f"<p><b>Fix and re-run:</b></p><ul>{problems_html}</ul>" if PROBLEMS else "")
 )
+if PROBLEMS:
+    # Fail the run (the app is deployed) so a partial install never looks clean.
+    raise RuntimeError("Installed with errors: " + "; ".join(PROBLEMS))
