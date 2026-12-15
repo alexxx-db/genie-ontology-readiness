@@ -18,12 +18,14 @@ Auth is on-behalf-of-user (OBO) by default:
     the SP directly.
 """
 
+import math
 import os
 import logging
 import contextvars
 from databricks.sdk import WorkspaceClient
 
 from server.doc_links import cloud_from_host
+from server.runtime_config import resolve_use_lakebase, resolve_workspace_id
 from server.user_agent import PRODUCT_NAME, PRODUCT_VERSION
 
 logger = logging.getLogger(__name__)
@@ -43,13 +45,16 @@ def get_user_token() -> str | None:
     """The forwarded end-user token for this request, or None when OBO is not the
     effective identity.
 
-    Under the deploy-time ``FORCE_SP`` override, OBO is disabled app-wide, so we
-    report None even if a token was forwarded. This makes FORCE_SP a single source
-    of truth: every identity decision keyed off this — auth headers (SQL *and* REST
-    reads via get_auth_headers), the SP source-resolution cache, and the
-    identity-aware user messaging — treats the SP as the identity.
+    Under the deploy-time ``FORCE_SP`` override (or a per-request ``force_sp``
+    override layered over it — see :mod:`server.behavior_flags`), OBO is disabled, so
+    we report None even if a token was forwarded. This makes the effective ``force_sp``
+    a single source of truth: every identity decision keyed off this — auth headers
+    (SQL *and* REST reads via get_auth_headers), the SP source-resolution cache, and
+    the identity-aware user messaging — treats the SP as the identity.
     """
-    if FORCE_SP:
+    from server.behavior_flags import effective, force_sp_override
+
+    if effective(force_sp_override(), FORCE_SP):
         return None
     return _user_token.get()
 
@@ -71,19 +76,70 @@ ASSESS_CATALOGS = [
     c.strip() for c in os.environ.get("ASSESS_CATALOGS", "").split(",") if c.strip()
 ]
 
+# Opt-in: assess UC Knowledge Pages (business-concept definitions) as an extra
+# Domains & Stewardship signal (#127). Off by default — when off the app makes NO
+# Pages API calls and emits NO Pages signals, so behaviour is unchanged. When on it
+# runs best-effort, listing Pages as the app service principal (the forwarded viewer
+# token is `sql`-scoped only and can't call the knowledge API). An unfiltered Pages
+# list needs account-level MANAGE DISCOVER on the SP — the same grant as Domains. See
+# README / CLAUDE.md. An unreadable Pages API never lowers the Domains score.
+ASSESS_UC_PAGES = os.environ.get("ASSESS_UC_PAGES", "false").lower() == "true"
+
 # Deploy-time identity override. When true, EVERY read runs as the app service
 # principal and OBO is never attempted, even if a viewer token is forwarded.
 # Off by default (OBO-first with SP fallback — see sql_client.execute_sql). Set
-# via the FORCE_SP env in app.yml, e.g. to guarantee consistent, workspace-wide
+# via the FORCE_SP env in app.yaml, e.g. to guarantee consistent, workspace-wide
 # system-table signals regardless of the viewer's grants.
 FORCE_SP = os.environ.get("FORCE_SP", "false").lower() == "true"
 
+# Opt-in: run a best-effort, DIAGNOSTIC-ONLY live Genie-MCP answer-quality probe as
+# part of the Genie pillar (#91). Off by default — when off the app makes NO MCP
+# calls, emits NO MCP signals, and the Genie pillar behaves exactly as before. When
+# on, the probe runs only in the DEFERRED enrichment phase (never on the scored
+# critical path): for each standalone agent it asks a few of the agent's own sample /
+# benchmark questions against the agent's per-agent managed MCP server
+# (POST /api/2.0/mcp/genie/{space_id}), on-behalf-of the viewer with an SP fallback,
+# selecting the agent's `query_space_*` tool, and records only solid, structure-derived
+# booleans / counts / latency per question (answered, a tool-level failure, or a
+# transport/protocol unavailable) — never any answer text, structured value, or row
+# values, and it does not guess SQL-generated / clarification. The results are NOT scored: they
+# never change genie_usage_score or the pillar score. Requires the `genie` user scope
+# on the app (databricks.yml) and, for the question source, CAN_EDIT on the agent; the
+# workspace must have the Genie managed-MCP preview enabled. See README / CLAUDE.md.
+PROBE_GENIE_MCP = os.environ.get("PROBE_GENIE_MCP", "false").lower() == "true"
+
+
+def env_seconds(name: str, default: float) -> float:
+    """A positive, finite number of seconds from env ``name``, else ``default``."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0:
+        logger.warning("%s=%r is not a positive, finite number of seconds; using %s", name, raw, default)
+        return default
+    return value
+
+
+# Hard cap on one background assessment run (see assessment/runs.py). Scan time
+# grows with the number of columns, so a very large metastore can take most of an
+# hour. A run whose result cannot be saved (history off) and that nothing reads is
+# cancelled after 90 s instead (the no-reader stop).
+MAX_RUN_SECONDS = env_seconds("GOR_MAX_RUN_SECONDS", 3 * 60 * 60)
+
 # Lakebase toggle — only used to persist assessment snapshots over time.
 # Defaults OFF so the app deploys stateless into any workspace.
-USE_LAKEBASE = os.environ.get("USE_LAKEBASE", "false").lower() == "true"
+# auto (default) = on when a Lakebase host is attached (the lakebase-db resource
+# supplies LAKEBASE_HOST); true / false force it. See runtime_config.py.
+USE_LAKEBASE = resolve_use_lakebase(os.environ.get("USE_LAKEBASE", "auto"), os.environ.get("LAKEBASE_HOST", ""))
 
-# Workspace id (for building deep links into the customer's workspace UI)
-WORKSPACE_ID = os.environ.get("WORKSPACE_ID", "")
+# Workspace id (for building deep links into the customer's workspace UI). Falls back
+# to the id the Apps runtime injects.
+WORKSPACE_ID, _WORKSPACE_ID_SOURCE = resolve_workspace_id(
+    os.environ.get("WORKSPACE_ID", ""), os.environ.get("DATABRICKS_WORKSPACE_ID", ""))
 
 # Optional Genie agent to test answer quality against (pillar 5)
 GENIE_SPACE_ID = os.environ.get("GENIE_SPACE_ID", "")

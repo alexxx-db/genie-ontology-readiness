@@ -5,7 +5,8 @@ export interface AIModel {
   label: string;
   provider: string;
   family: string;
-  open_source: boolean;
+  /** null means licensing is unverified for this endpoint ID. */
+  open_source: boolean | null;
 }
 
 export interface ConfigPillar {
@@ -25,8 +26,23 @@ export interface AppConfig {
   ai_models: AIModel[];
   default_model: string;
   lakebase_enabled: boolean;
+  warehouse_configured?: boolean;
+  history_ready?: boolean;
   genie_space_configured: boolean;
   assess_catalogs: string[];
+  build?: BuildInfo;
+}
+
+/** The running build, from /api/config (version + Git commit + deployment). */
+export interface BuildInfo {
+  label: string;
+  version: string;
+  commit: string | null;
+  commit_short: string | null;
+  ref: string | null;
+  deployment_id: string | null;
+  deployed_at: string | null;
+  source: 'env' | 'deployment' | 'git' | null;
 }
 
 export interface Signal {
@@ -62,6 +78,8 @@ export interface DrillDown {
   rows: Record<string, string | number | null>[];
   // Column keys the drill-down modal offers as slice-by filters (workspace/catalog/schema/agent).
   dimensions?: string[];
+  // Set when the server kept only the first `rows.length` of `total_rows` rows.
+  total_rows?: number;
 }
 
 // A catalog accessible to the selected workspaces, for the pre-run catalog filter.
@@ -125,6 +143,10 @@ export interface PillarScore {
   note: string | null;
   signals: Signal[];
   gaps: string[];
+  // Impact for Genie Ontology (server/impact.py). Optional: snapshots saved before
+  // impact statements existed have none.
+  impact?: string | null;
+  gap_impacts?: (string | null)[];
   best_practices: string[];
   summary: string;
   metrics: Record<string, unknown>;
@@ -132,6 +154,9 @@ export interface PillarScore {
   drill_down: DrillDown | null;
   source_queries: SourceQuery[];
   unavailable_reason: UnavailableReason | null;
+  // Left out of the overall score (not a 0), with a short reason to show the user.
+  score_excluded?: boolean;
+  score_excluded_reason?: string | null;
 }
 
 // Which identity actually served a pillar's reads, so the UI can show whether the
@@ -149,12 +174,24 @@ export interface ScorecardOverall {
   level_label: string;
   readiness_stage: string;
   readiness_detail: string;
+  // Fixed framing: the score is readiness for Genie Ontology (Private Preview).
+  readiness_framing?: string;
   assessed_at?: string;
+  // Pillars left out of the overall score because the app couldn't measure them (e.g. Domains
+  // without MANAGE DISCOVER). Absent on snapshots saved before this field existed.
+  excluded_pillars?: ExcludedPillar[];
+}
+
+export interface ExcludedPillar {
+  key: string;
+  name: string;
+  reason?: string | null;
 }
 
 export interface TopGap {
   pillar: string;
   gap: string;
+  impact?: string | null;
 }
 
 export interface Scorecard {
@@ -163,12 +200,26 @@ export interface Scorecard {
   top_gaps: TopGap[];
 }
 
+// What a run covered (#89). Lower-cased, sorted names; [] catalogs = all catalogs,
+// [] workspace_ids = all workspaces. null on snapshots saved before scopes existed.
+export interface AssessmentScope {
+  genie_audit_lookback_days?: number;
+  catalogs: string[];
+  schemas: string[];
+  workspace_mode: 'include' | 'exclude' | null;
+  workspace_ids: string[];
+}
+
 export interface HistorySnapshot {
   id: string | number;
   created_at: string;
   created_by: string;
   overall_score: number;
   overall_level: number;
+  scope?: AssessmentScope | null;
+  scope_hash?: string | null;
+  /** The run that produced the result (absent for results saved before it was recorded). */
+  run_id?: string | null;
 }
 
 export interface HistoryResponse {
@@ -240,12 +291,15 @@ export interface CompareEndpoint {
   id: number | string | null;
   created_at: string | null;
   overall: ScorecardOverall;
+  scope?: AssessmentScope | null;
 }
 
 export interface CompareResult {
   baseline: CompareEndpoint;
   current: CompareEndpoint;
   overall: CompareOverall;
+  // Pillars not scored in exactly one of the two runs (absent on older servers).
+  not_scored_changed?: string[];
   pillars: PillarDiff[];
   summary: {
     improved: number;
@@ -255,6 +309,9 @@ export interface CompareResult {
     removed: number;
     unavailable: number;
   };
+  // #89: false when the two runs covered different catalogs/schemas/workspaces;
+  // null when either run predates saved scopes.
+  same_scope?: boolean | null;
 }
 
 export interface PlanListItem {
@@ -333,14 +390,24 @@ export interface ChatMessage {
   content: string;
 }
 
+// Best-effort per-agent curation (#24). Reading an agent's curation detail needs
+// CAN_EDIT and only works for agents co-located in this workspace, so each row is
+// labeled "where visible": `readable: false` means the serialized space couldn't be
+// fetched (other workspace / no CAN_EDIT / 403 / not-found) and the counts are null —
+// a "not assessed" state that must NEVER be shown as 0. Curation never affects the score.
 export interface GenieSpaceCuration {
   title: string;
-  instructions: number;
-  sample_questions: number;
-  example_sqls: number;
-  functions: number;
-  benchmarks: number;
-  tables: number;
+  readable: boolean;
+  type?: 'standalone' | 'dashboard';
+  instructions: number | null;
+  sample_questions: number | null;
+  example_sqls: number | null;
+  filters_snippets: number | null;
+  expressions_snippets: number | null;
+  measures_snippets: number | null;
+  functions: number | null;
+  benchmarks: number | null;
+  tables: number | null;
 }
 
 export interface GenieSpace {

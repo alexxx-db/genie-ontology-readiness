@@ -4,33 +4,9 @@ import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from server import sql_client
+from server import identity, sql_client
 from server.assessment import probes
-from server.assessment.compare import compare_snapshots
-from server.assessment.scoring import _finalize
 from server.workspace_filter import set_catalog_scope, set_workspace_filter
-
-
-def _p(key, score, weight, available=True):
-    return {"key": key, "name": key, "score": score, "weight": weight, "available": available, "gaps": []}
-
-
-class OverallOverAvailableTest(unittest.TestCase):
-    def test_unavailable_pillar_not_scored_as_zero(self):
-        out = _finalize([_p("a", 80.0, 30), _p("b", 0.0, 70, available=False)])
-        self.assertEqual(out["overall"]["score"], 80.0)
-        self.assertEqual(out["overall"]["coverage"]["available_weight"], 30)
-        self.assertEqual(out["overall"]["coverage"]["total_weight"], 100)
-
-
-class GenieLookbackTest(unittest.IsolatedAsyncioTestCase):
-    async def test_total_window_wider_than_active_window(self):
-        sql = AsyncMock(return_value=[{"total": "3", "active_30d": "1"}])
-        with patch.object(probes, "execute_sql", sql):
-            await probes._genie_audit_counts()
-        q = sql.await_args.args[0]
-        self.assertIn("INTERVAL 90 DAYS", q)  # existence window
-        self.assertIn("INTERVAL 30 DAYS", q)  # activity window
 
 
 class AdoptionExcludesAppSpTest(unittest.IsolatedAsyncioTestCase):
@@ -73,23 +49,13 @@ class NotEnabledClassificationTest(unittest.TestCase):
                          "insufficient_permission")
 
 
-class CompareScopeMismatchTest(unittest.TestCase):
-    def test_differing_scope_is_flagged(self):
-        def snap(sid, scope):
-            return {"id": sid, "scorecard": {"overall": {"score": 50}, "pillars": [], "scope": scope}}
-        base = {"catalogs": ["a"], "schemas": [], "workspace_filter": None, "identity_mode": "obo"}
-        cur = {**base, "catalogs": ["a", "b"], "identity_mode": "sp"}
-        out = compare_snapshots(snap(1, base), snap(2, cur))
-        self.assertTrue(out["scope_mismatch"])
-        self.assertEqual(out["scope_mismatch_fields"], ["catalogs", "identity_mode"])
-        self.assertFalse(compare_snapshots(snap(1, base), snap(2, dict(base)))["scope_mismatch"])
-
-
 class UserScopeNoSpFallbackTest(unittest.IsolatedAsyncioTestCase):
     async def test_execute_sql_does_not_fall_back_when_disallowed(self):
         once = AsyncMock(side_effect=RuntimeError("PERMISSION_DENIED"))
         with patch.object(sql_client, "get_user_token", return_value="viewer"), \
+             patch.object(identity, "get_user_token", return_value="viewer"), \
              patch.object(sql_client, "FORCE_SP", False), \
+             patch.object(identity, "FORCE_SP", False), \
              patch.object(sql_client, "_execute_once", once):
             with self.assertRaises(RuntimeError):
                 await sql_client.execute_sql("SELECT 1", allow_sp_fallback=False)

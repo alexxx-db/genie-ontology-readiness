@@ -58,18 +58,9 @@ async def lifespan(app: FastAPI):
     from server.sql_client import execute_sql
 
     async def init_lakebase():
-        if USE_LAKEBASE:
-            from server.lakebase_client import init_pool, is_available
-            # init_pool never raises: a pool or table failure leaves history
-            # cleanly disabled (retried later) instead of crashing startup.
-            try:
-                await init_pool()
-            except Exception as e:
-                logger.warning(f"Lakebase init failed: {e}")
-            if is_available():
-                logger.info("Lakebase pool ready — assessment history + plans enabled")
-            else:
-                logger.warning("Lakebase pool unavailable — history/plans disabled")
+        # Never raises: a Lakebase error leaves history off and the app running.
+        from server.lakebase_client import start_history
+        await start_history()
 
     async def warmup_warehouse():
         try:

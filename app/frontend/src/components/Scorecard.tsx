@@ -12,8 +12,37 @@ import {
   YAxis,
   Tooltip,
 } from 'recharts';
-import { ChevronDown, RefreshCw, AlertTriangle, TrendingUp, Play, Gauge as GaugeIcon, Loader2, Sparkles, ListChecks, History, Plus, Server, Download, FileDown, GitCompareArrows } from 'lucide-react';
-import { apiGet, streamPostEvents } from '../hooks/useApi';
+import { ChevronDown, RefreshCw, AlertTriangle, TrendingUp, Play, Gauge as GaugeIcon, Loader2, Sparkles, ListChecks, History, Plus, Server, Download, FileDown, GitCompareArrows, Square } from 'lucide-react';
+import { ApiError, apiDelete, apiGet } from '../hooks/useApi';
+import { useCopy } from '../hooks/useCopy';
+import {
+  AssessRunError,
+  RUN_ALREADY_ENDED,
+  RUN_JUST_FINISHED,
+  RUN_STOPPED_EARLIER,
+  RUN_STOPPED_NOTICE,
+  STOP_CONFIRM,
+  STOP_CONFLICT_CONFIRM,
+  conflictingRunId,
+  createFollowGate,
+  followFailure,
+  forgetRun,
+  isUserStop,
+  LAST_RUN_UNSAVED_NOTICE,
+  FINISHED_WHILE_AWAY_NOTICE,
+  completionEffects,
+  findFinishedWhileAway,
+  RUN_LOST_MESSAGE,
+  rememberRun,
+  rememberedRun,
+  type RememberedRun,
+  reattachActive,
+  unsavedRunNotice,
+  runAssessment,
+  serverErrorDetails,
+  stopWithConfirm,
+} from '../utils/assessRun';
+import type { ActiveRunResponse, PendingPillar } from '../utils/assessRun';
 import type {
   AppConfig,
   Scorecard as ScorecardType,
@@ -34,16 +63,44 @@ import type {
 } from '../types';
 import { levelStyle, scoreColor } from '../theme/levels';
 import { downloadAllZip } from '../utils/exportAll';
+import { defaultTrendScope, resolveTrendScope, scopeDetail, scopeLabel, scopeOptions, trendRuns } from '../utils/scope';
+import { intersectNames } from '../utils/prefill';
+import { buildAssessBody } from '../utils/assessBody';
 import PillarDetail from './PillarDetail';
+import { ExcludedPillarsNote, NOT_SCORED_EXPLAINER } from './NotScored';
+import { historyStatus } from '../utils/history';
+import { HISTORY_OFF, HistoryOffNotice } from './HistoryOffNotice';
 import CatalogFilter from './CatalogFilter';
 import SchemaFilter from './SchemaFilter';
 import CompareModal from './CompareModal';
+import { buildLines } from './BuildWatermark';
 
-type AssessEvent =
-  | { type: 'pillar'; pillar: PillarScore }
-  | { type: 'pillar_progress'; key: string; done: number; total: number; detail: string }
-  | { type: 'complete'; overall: ScorecardOverall; pillars: PillarScore[]; top_gaps: TopGap[]; snapshot_id?: number | null }
-  | { type: 'error'; error: string };
+/** Error line plus optional expandable detail lines (with a copy button). */
+function ErrorNotice({ message, details, centered }: { message: string; details?: string[]; centered?: boolean }) {
+  const [copied, copyText] = useCopy();
+  const hasDetails = !!details && details.length > 0;
+  const copy = () => copyText([message, ...(details || [])].join('\n'));
+  return (
+    <div className={`mt-4 text-sm text-red-600 ${centered ? 'mx-auto max-w-2xl' : ''}`} role="alert">
+      <p className={`flex items-center gap-1.5 ${centered ? 'justify-center' : ''}`}>
+        <AlertTriangle size={14} className="shrink-0" /> {message}
+      </p>
+      {hasDetails && (
+        <details className="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-left text-xs text-red-800">
+          <summary className="cursor-pointer select-none font-medium">Details</summary>
+          <ul className="mt-2 space-y-1 break-words">
+            {details!.map((d, i) => (
+              <li key={i}>{d}</li>
+            ))}
+          </ul>
+          <button type="button" onClick={copy} className="mt-2 underline hover:no-underline">
+            {copied ? 'Copied' : 'Copy details'}
+          </button>
+        </details>
+      )}
+    </div>
+  );
+}
 
 function Gauge({ score, color }: { score: number; color: string }) {
   const radius = 52;
@@ -148,17 +205,49 @@ export default function Scorecard({
 }) {
   const [phase, setPhase] = useState<'idle' | 'running' | 'done'>(scorecard ? 'done' : 'idle');
   const [progressByKey, setProgressByKey] = useState<Record<string, string>>({});
+  // Intra-pillar progress ({done,total}) per pillar, from `pillar_progress` events.
+  // Used to weight the running progress bar so the long Metadata scan (#175) advances
+  // smoothly instead of looking stuck on one discrete step.
+  const [progressFracByKey, setProgressFracByKey] = useState<Record<string, { done: number; total: number }>>({});
   const [pillarsByKey, setPillarsByKey] = useState<Record<string, PillarScore>>(() =>
     scorecard ? Object.fromEntries(scorecard.pillars.map((p) => [p.key, p])) : {}
   );
   const [overall, setOverall] = useState<ScorecardOverall | null>(scorecard?.overall ?? null);
   const [topGaps, setTopGaps] = useState<TopGap[]>(scorecard?.top_gaps ?? []);
   const [error, setError] = useState<string | null>(null);
+  // Detail lines that belong to one error message (ignored once the message changes).
+  const [errorDetails, setErrorDetails] = useState<{ message: string; lines: string[] } | null>(null);
+  const shownDetails = error && errorDetails?.message === error ? errorDetails.lines : undefined;
   const [expanded, setExpanded] = useState<string | null>(null);
   const [history, setHistory] = useState<HistorySnapshot[]>([]);
+  // Whether runs are saved here (see utils/history): drives the history list and notices.
+  const historyState = historyStatus(config);
   const [currentId, setCurrentId] = useState<number | null>(null);
   const [loadingId, setLoadingId] = useState<number | null>(null);
+  // The signed-in user, as the server sees it (from /assess/runs/active). Ties a remembered run to them.
+  const viewerRef = useRef<string | null>(null);
+  const fetchActive = () =>
+    apiGet<ActiveRunResponse>('/assess/runs/active').then((r) => {
+      if (r.viewer) viewerRef.current = r.viewer;
+      return r;
+    });
+  // Following the run in this tab. Aborting it only stops following: the run goes on
+  // on the server, and the page can reattach to it (see the mount effect).
   const abortRef = useRef<AbortController | null>(null);
+  // Always the latest refreshHistory (a run followed from mount must not keep a stale one).
+  const refreshRef = useRef<() => void>(() => {});
+  refreshRef.current = refreshHistory;
+  // One follower at a time. `busy` covers the gap before the first event (attaching
+  // to a run that is working but has not emitted yet): Run and New are disabled then.
+  const gate = useRef(createFollowGate()).current;
+  const [busy, setBusy] = useState(false);
+  // The run this tab is following (for Stop), and a run that a new start found already running.
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [conflictRunId, setConflictRunId] = useState<string | null>(null);
+  // The blocking run is the one slot all users share (no identity forwarded): say so.
+  const [conflictShared, setConflictShared] = useState(false);
+  // A note about the last run (for example, that it was stopped and not saved).
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Workspace scope (#25/#10): activity-based signals count within the deployed
   // workspace only, so they're never account-wide. The scope is fixed to the
@@ -171,20 +260,54 @@ export default function Scorecard({
   // when the workspace selection changes. Value = selected catalog names ([] = all).
   const [catalogs, setCatalogs] = useState<CatalogInfo[]>([]);
   const [catalogsAvailable, setCatalogsAvailable] = useState(true);
-  const [catalogsLoading, setCatalogsLoading] = useState(false);
+  // True from the first render: the catalog list is fetched on mount, so the picker must
+  // not read "No catalogs" before that first answer.
+  const [catalogsLoading, setCatalogsLoading] = useState(true);
   const [catFilter, setCatFilter] = useState<string[]>([]);
   const [schemas, setSchemas] = useState<SchemaInfo[]>([]);
   const [schemasAvailable, setSchemasAvailable] = useState(true);
   const [schemasLoading, setSchemasLoading] = useState(false);
-  const [schemaFilter, setSchemaFilter] = useState('');
+  const [schemaFilter, setSchemaFilter] = useState<string[]>([]);
   const singleCatalog = catFilter.length === 1 ? catFilter[0] : null;
+  // New-assessment scope prefill (#175): a run's recorded scope preselects the
+  // pickers. The catalog/schema option effects refetch and RESET their selection,
+  // so a one-shot plan is stashed here and consumed as each list resolves (seed
+  // catalogs after /catalogs answers, schemas after /schemas answers) rather than
+  // set up-front where the refetch-resets would clobber it. `catalogsDone` marks the
+  // catalog half consumed; `targetCatalog` records which single catalog the schema
+  // half must match, so a /schemas response for a different catalog can never seed it.
+  const pendingPrefillRef = useRef<
+    { catalogs: string[]; schemas: string[]; catalogsDone: boolean; targetCatalog: string | null } | null
+  >(null);
+  // Request-generation guards: bumped at the start of each catalog/schema fetch so a
+  // slow/out-of-order response from a superseded request can neither seed nor clear a
+  // newer prefill (the stale-response race). Each `.then`/`.catch` captures its gen and
+  // bails when it no longer matches the current one.
+  const catGenRef = useRef(0);
+  const schemaGenRef = useRef(0);
+  // While a run's scope is being restored into the pickers, the catalog filter is
+  // transiently empty (= "all"); block Run (and freeze scope editing) until the restore
+  // finishes or fails so a run can't go out broader than the recorded scope (#175).
+  const [prefilling, setPrefilling] = useState(false);
+  // Cancel any in-flight restore: forget the plan, invalidate pending catalog/schema
+  // responses (bump both generations), and ungate Run. Idempotent and a NO-OP when no
+  // restore is active — otherwise it would bump the generation guards and strand the
+  // ordinary in-flight /catalogs (or /schemas) option fetch, whose response would then
+  // be discarded with no replacement request, leaving the picker stuck loading.
+  function cancelPrefill() {
+    if (!pendingPrefillRef.current && !prefilling) return;
+    pendingPrefillRef.current = null;
+    catGenRef.current++;
+    schemaGenRef.current++;
+    setPrefilling(false);
+  }
   const [zipBusy, setZipBusy] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
 
   function refreshHistory() {
     // No persistence without Lakebase — nothing to fetch or list.
-    if (!config.lakebase_enabled) return;
+    if (historyState !== 'saved') return;
     apiGet<HistoryResponse>('/assess/history')
       .then((h) => setHistory(h.snapshots || []))
       .catch(() => {});
@@ -194,8 +317,11 @@ export default function Scorecard({
   // has drill-down rows (in canonical pillar order).
   async function handleExportAll() {
     setZipBusy(true);
+    setError(null);
     try {
       await downloadAllZip(config.pillars.map((cp) => pillarsByKey[cp.key]).filter(Boolean));
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
       setZipBusy(false);
     }
@@ -266,7 +392,22 @@ export default function Scorecard({
         }
       })
       .catch(() => {});
-    return () => abortRef.current?.abort();
+    // A run that is still working (this tab was closed or reloaded meanwhile): show its progress again.
+    let mounted = true;
+    // Busy until we know whether a run is being followed (and while it is attached).
+    setBusy(true);
+    void reattachActive({
+      getActive: fetchActive,
+      attach: (id, remembered) => follow({ attachTo: id, remembered }),
+      mounted: () => mounted,
+      remembered: rememberedRun,
+    }).finally(() => {
+      if (mounted) setBusy(false);
+    });
+    return () => {
+      mounted = false;
+      abortRef.current?.abort();
+    };
   }, []);
 
   // Refetch the catalog options whenever the workspace selection changes, so the
@@ -276,45 +417,92 @@ export default function Scorecard({
     const qs = include
       ? `?workspace_ids=${encodeURIComponent(wsFilter.workspace_ids.join(','))}&mode=include`
       : `?mode=${wsFilter.mode}`;
-    // Only the latest selection's response may land (an older, slower one is dropped).
-    let stale = false;
+    // A prefill is pending: clear the catalog selection first so the derived
+    // `singleCatalog` passes through null, which guarantees the schema effect
+    // re-fires once the prefilled catalog lands (even if it equals the prior one).
+    if (pendingPrefillRef.current && !pendingPrefillRef.current.catalogsDone) setCatFilter([]);
+    const gen = ++catGenRef.current;
     setCatalogsLoading(true);
     apiGet<CatalogsResponse>(`/catalogs${qs}`)
       .then((r) => {
-        if (stale) return;
-        setCatalogs(r.catalogs || []);
+        // Ignore a response from a superseded request: a newer workspace change
+        // already took over, and acting here would seed/clear the wrong prefill.
+        if (gen !== catGenRef.current) return;
+        const list = r.catalogs || [];
+        setCatalogs(list);
         setCatalogsAvailable(r.available);
-        setCatFilter([]); // reset to no filter (empty = assess all) for the new workspace scope
+        const pf = pendingPrefillRef.current;
+        if (pf && !pf.catalogsDone) {
+          // Seed from the recorded scope, dropping catalogs that no longer exist.
+          const picked = intersectNames(pf.catalogs, list.map((c) => c.name));
+          setCatFilter(picked);
+          pf.catalogsDone = true;
+          // Schemas only apply to a single catalog; record it as the schema half's
+          // target so a later /schemas response for a different catalog can't seed it.
+          pf.targetCatalog = picked.length === 1 ? picked[0] : null;
+          // Not a single catalog → there is no schema half; the restore is finished.
+          if (picked.length !== 1) { pendingPrefillRef.current = null; setPrefilling(false); }
+        } else {
+          setCatFilter([]); // reset to no filter (empty = assess all) for the new workspace scope
+          // A fresh workspace change after the catalog half was already seeded
+          // invalidates a still-pending schema half — drop it so it can't mis-apply.
+          if (pf) { pendingPrefillRef.current = null; setPrefilling(false); }
+        }
       })
-      .catch(() => { if (!stale) { setCatalogs([]); setCatalogsAvailable(false); } })
-      .finally(() => { if (!stale) setCatalogsLoading(false); });
-    return () => { stale = true; };
+      .catch(() => {
+        if (gen !== catGenRef.current) return;
+        setCatalogs([]); setCatalogsAvailable(false);
+        if (pendingPrefillRef.current) { pendingPrefillRef.current = null; setPrefilling(false); }
+      })
+      .finally(() => { if (gen === catGenRef.current) setCatalogsLoading(false); });
   }, [wsFilter]);
 
   // Schema picker lists schemas only after the user picks exactly one catalog.
   useEffect(() => {
+    // Bump first so a pending /schemas response is invalidated the moment the
+    // selected catalog changes — including back to none — preventing a stale
+    // response from seeding schemas for a catalog that is no longer selected.
+    const gen = ++schemaGenRef.current;
     if (!singleCatalog) {
       setSchemas([]);
       setSchemasAvailable(true);
-      setSchemaFilter('');
+      setSchemaFilter([]);
+      // While the catalog half is still resolving (catalogsDone === false) this null is
+      // the transient clear from the catalog effect — leave the prefill alone. But once
+      // the catalog half IS done, going to zero/multiple catalogs means the schema half
+      // can never land: end the restore here so `prefilling` can't get stuck true.
+      const pf = pendingPrefillRef.current;
+      if (pf && pf.catalogsDone) { pendingPrefillRef.current = null; setPrefilling(false); }
       return;
     }
-    let stale = false;
     setSchemasLoading(true);
-    setSchemaFilter('');
+    setSchemaFilter([]);
     apiGet<SchemasResponse>(`/schemas?catalog=${encodeURIComponent(singleCatalog)}`)
       .then((r) => {
-        if (stale) return;
-        setSchemas(r.schemas || []);
+        // Ignore a response for a catalog that is no longer the selected one.
+        if (gen !== schemaGenRef.current) return;
+        const list = r.schemas || [];
+        setSchemas(list);
         setSchemasAvailable(r.available);
+        const pf = pendingPrefillRef.current;
+        if (pf && pf.catalogsDone) {
+          // Only seed when this response is for the prefill's TARGET catalog; a scope
+          // change to another catalog must not consume the pending schema prefill.
+          // Either way the restore resolves here, so `prefilling` is always cleared.
+          if (pf.targetCatalog === singleCatalog) {
+            setSchemaFilter(intersectNames(pf.schemas, list.map((s) => s.name)));
+          }
+          pendingPrefillRef.current = null;
+          setPrefilling(false);
+        }
       })
       .catch(() => {
-        if (stale) return;
+        if (gen !== schemaGenRef.current) return;
         setSchemas([]);
         setSchemasAvailable(false);
+        if (pendingPrefillRef.current) { pendingPrefillRef.current = null; setPrefilling(false); }
       })
-      .finally(() => { if (!stale) setSchemasLoading(false); });
-    return () => { stale = true; };
+      .finally(() => { if (gen === schemaGenRef.current) setSchemasLoading(false); });
   }, [singleCatalog]);
 
   // The workspace the assessment is scoped to (the deployed workspace). Shown as a
@@ -322,7 +510,9 @@ export default function Scorecard({
   const scopedWorkspaceName = useMemo(() => {
     const id = wsFilter.workspace_ids[0];
     const w = workspaces.find((ws) => ws.is_current) || (id ? workspaces.find((ws) => ws.id === id) : undefined);
-    return w?.name || id || null;
+    // Never the bare id: until /workspaces answers (it can take a few seconds on a cold
+    // warehouse), the label reads "the deployed workspace".
+    return w?.name || null;
   }, [workspaces, wsFilter]);
 
   const scopedWorkspaceLabel = (
@@ -335,97 +525,273 @@ export default function Scorecard({
   const completedCount = Object.keys(pillarsByKey).length;
   const totalPillars = config.pillars.length;
 
+  // Progress-bar fill (#175): count completed pillars, plus the Metadata pillar's
+  // own intra-pillar fraction while it is still scanning (its column-coverage pass
+  // over every catalog is by far the longest step, so without this the bar can sit
+  // on one notch for a long time). Presentational only; never exceeds 100%.
+  const weightedComplete = useMemo(() => {
+    let c = completedCount;
+    if (!pillarsByKey['metadata']) {
+      const f = progressFracByKey['metadata'];
+      if (f && f.total > 0) c += Math.min(1, Math.max(0, f.done / f.total));
+    }
+    return Math.min(c, totalPillars);
+  }, [completedCount, totalPillars, pillarsByKey, progressFracByKey]);
+
+  // Fraction 0..1 for the running progress bar; guards totalPillars === 0 so an empty
+  // pillar config can't produce NaN% width.
+  const progressFraction = totalPillars > 0 ? Math.min(1, weightedComplete / totalPillars) : 0;
+
   const radarData = useMemo(
     () =>
-      config.pillars.map((p) => ({
-        // Use the pillar's card title (name), not its long description, so the
-        // radar labels match the 7 pillar cards below.
-        pillar: p.name,
-        score: Math.round(pillarsByKey[p.key]?.score ?? 0),
-      })),
+      config.pillars
+        // A not-scored pillar has no value to plot (a 0 would look measured), so it is left off.
+        .filter((p) => !pillarsByKey[p.key]?.score_excluded)
+        .map((p) => ({
+          // Use the pillar's card title (name), not its long description, so the
+          // radar labels match the pillar cards below.
+          pillar: p.name,
+          score: Math.round(pillarsByKey[p.key]?.score ?? 0),
+        })),
     [config.pillars, pillarsByKey]
   );
 
+  // "Readiness over time" only plots runs with the SAME scope (#89): a run on
+  // catalog A next to one on A+B isn't a trend. Default to the scope of the run on
+  // screen; the picker switches to another saved scope. Runs saved before scopes
+  // were recorded (no scope_hash) are left out.
+  const trendScopes = useMemo(() => scopeOptions(history), [history]);
+  const autoTrendScope = useMemo(() => defaultTrendScope(history, currentId), [history, currentId]);
+  const [pickedTrendScope, setPickedTrendScope] = useState<string | null>(null);
+  // A pick lasts until a different run is shown (then follow that run's scope).
+  useEffect(() => setPickedTrendScope(null), [currentId]);
+  const trendScope = resolveTrendScope(pickedTrendScope, trendScopes, autoTrendScope);
   const trendData = useMemo(
     () =>
-      [...history]
-        .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
-        .map((h) => ({
-          date: new Date(h.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
-          score: h.overall_score,
-        })),
-    [history]
+      trendRuns(history, trendScope).map((h) => ({
+        date: new Date(h.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+        score: h.overall_score,
+      })),
+    [history, trendScope]
   );
 
   async function run() {
     if (phase === 'running') return;
-    // Cancel any in-flight stream / snapshot load so it can't write into this run.
-    abortRef.current?.abort();
+    // Don't submit while a run's scope is still being restored into the pickers: the
+    // catalog filter is transiently empty (= all catalogs), which would broaden the
+    // assessment beyond the recorded scope (#175).
+    if (prefilling) return;
+    setConflictRunId(null);
+    await follow({
+      body: buildAssessBody(wsFilter, catFilter, schemaFilter),
+    });
+  }
+
+  /** Follow a run (a new one, `body`, or one already working, `attachTo`) until it ends.
+   * What is on screen is kept until the run is live (started, or its first event
+   * arrived), so a refused start or a run that is gone leaves the page as it was. */
+  async function follow({ body, attachTo, remembered = null }: { body?: unknown; attachTo?: string; remembered?: RememberedRun | null }) {
+    if (!gate.tryStart()) return;
+    setBusy(true);
     const controller = new AbortController();
     abortRef.current = controller;
+
+    const collected: Record<string, PillarScore> = {};
+    const progress: Record<string, string> = {};
+    let completed = false;
+    let began = false;
+    const begin = (runId: string) => {
+      began = true;
+      setError(null);
+      setErrorDetails(null);
+      setNotice(null);
+      setConflictRunId(null);
+      setPillarsByKey({});
+      setProgressByKey({});
+      setProgressFracByKey({});
+      setOverall(null);
+      setTopGaps([]);
+      setCurrentId(null);
+      setPhase('running');
+      setActiveRunId(runId);
+      if (viewerRef.current) rememberRun(runId, viewerRef.current);
+    };
+    const pending = (): PendingPillar[] =>
+      config.pillars
+        .filter((cp) => !collected[cp.key])
+        .map((cp) => ({ name: cp.name, progress: progress[cp.key] }));
+    const showError = (message: string, lines: string[]) => {
+      // The build goes into every run error, so a copied report says which deploy it came from.
+      const all = [...lines, ...buildLines(config.build)];
+      setError(message);
+      setErrorDetails(all.length ? { message, lines: all } : null);
+    };
+    const idlePhase = () => setPhase(Object.keys(collected).length > 0 ? 'done' : 'idle');
+    try {
+      await runAssessment({
+        body: body ?? {},
+        runId: attachTo,
+        signal: controller.signal,
+        pending,
+        onRunId: (id) => {
+          if (!began) begin(id);
+        },
+        onEvent: (ev) => {
+          if (ev.type === 'pillar') {
+            collected[ev.pillar.key] = ev.pillar;
+            setPillarsByKey({ ...collected });
+          } else if (ev.type === 'pillar_progress') {
+            progress[ev.key] = ev.detail;
+            setProgressByKey((prev) => ({ ...prev, [ev.key]: ev.detail }));
+            if (typeof ev.done === 'number' && typeof ev.total === 'number' && ev.total > 0) {
+              setProgressFracByKey((prev) => ({ ...prev, [ev.key]: { done: ev.done, total: ev.total } }));
+            }
+          } else if (ev.type === 'complete') {
+            completed = true;
+            forgetRun();
+            setNotice(unsavedRunNotice(ev, historyState === 'saved'));
+            setOverall(ev.overall);
+            setTopGaps(ev.top_gaps);
+            setScorecard({ overall: ev.overall, pillars: ev.pillars, top_gaps: ev.top_gaps });
+            setPhase('done');
+            const done = completionEffects(ev, historyState === 'saved');
+            if (done.currentId != null) setCurrentId(done.currentId);
+            if (done.refreshHistory) refreshRef.current();
+          } else if (isUserStop(ev)) {
+            forgetRun();
+            setNotice(RUN_STOPPED_NOTICE);
+          } else if (ev.type === 'error') {
+            forgetRun();
+            showError(ev.error, serverErrorDetails(ev, pending()));
+          }
+        },
+      });
+      if (!completed && began) idlePhase();
+      forgetRun();
+    } catch (e) {
+      // Unmount or reload: this tab stops following. The run itself is not cancelled.
+      if ((e as Error).name === 'AbortError') return;
+      const failure = followFailure(e, { fromRemembered: remembered !== null, began });
+      if (failure === 'conflict') {
+        // One run per user: the page keeps what it showed; offer to open the one working, or stop it.
+        const blocking = await conflictingRunId(fetchActive);
+        if (blocking) {
+          setConflictShared(blocking.shared);
+          setConflictRunId(blocking.runId);
+        } else {
+          showError(RUN_JUST_FINISHED, []);
+        }
+        return;
+      }
+      forgetRun();
+      if (failure === 'last-run-gone') {
+        // The remembered run is no longer on the server. If it finished while the page was
+        // away, its saved result is shown; otherwise say it did not finish (or was not saved).
+        const finishedId = remembered && historyState === 'saved'
+          ? await findFinishedWhileAway({
+              list: () => apiGet<HistoryResponse>('/assess/history').then((h) => h.snapshots || []),
+              runId: remembered.runId,
+            })
+          : null;
+        if (finishedId != null) {
+          await loadSnapshot(finishedId);
+          setNotice(FINISHED_WHILE_AWAY_NOTICE);
+          refreshRef.current();
+        } else if (historyState === 'saved') {
+          showError(RUN_LOST_MESSAGE, []);
+        } else {
+          setNotice(LAST_RUN_UNSAVED_NOTICE);
+        }
+        return;
+      }
+      if (e instanceof AssessRunError) showError(e.message, e.details);
+      else showError((e as Error).message, []);
+      if (began) idlePhase();
+    } finally {
+      gate.end();
+      setBusy(false);
+      if (abortRef.current === controller) abortRef.current = null;
+      setActiveRunId(null);
+    }
+  }
+
+  /** Stop a run: the one this tab follows, or (`blocking`) the one that refused a new start.
+   * A failed stop is shown and changes nothing else. A run that already ended is said so. */
+  async function stopRunById(runId: string, blocking: boolean) {
+    try {
+      const outcome = await stopWithConfirm({
+        runId,
+        message: blocking ? STOP_CONFLICT_CONFIRM : STOP_CONFIRM,
+        confirm: (m) => window.confirm(m),
+        del: apiDelete,
+      });
+      if (outcome === 'declined') return;
+      if (blocking) {
+        setConflictRunId(null);
+        setNotice(outcome === 'stopped' ? RUN_STOPPED_EARLIER : RUN_ALREADY_ENDED);
+      } else if (outcome === 'ended') {
+        setNotice(RUN_ALREADY_ENDED);
+      }
+      if (outcome === 'ended') refreshHistory();
+    } catch (e) {
+      setError(`Could not stop ${blocking ? 'the earlier assessment' : 'the assessment'}: ${(e as Error).message}. It is still running; try again.`);
+    }
+  }
+
+  // "New assessment": go back to the intro page so the user can set the scope
+  // (catalogs / schemas) before running. It does not start a run by itself.
+  // The last completed scorecard stays in the parent, so the Plan tab keeps it.
+  //
+  // Scope prefill (#175): when starting from a completed/viewed run, preselect that
+  // run's recorded scope so the pickers don't show a stale live selection. The
+  // workspace filter is applied here (which drives the catalog refetch); the catalog
+  // and schema selections are stashed and seeded as each list resolves (see the
+  // option effects). Runs saved before scopes were recorded (scope == null) keep the
+  // old behavior — the live selection is left untouched.
+  function startNew() {
+    if (phase === 'running') return;
+    const scope = currentId != null ? history.find((h) => Number(h.id) === Number(currentId))?.scope : null;
+    // Fully cancel any restore already in flight before starting this one, so a
+    // second New can't leave a stale prefill behind or ungate Run against the
+    // transiently-empty scope (bumps generations → old responses are ignored).
+    cancelPrefill();
     setError(null);
+    setErrorDetails(null);
     setPillarsByKey({});
     setProgressByKey({});
+    setProgressFracByKey({});
     setOverall(null);
     setTopGaps([]);
     setCurrentId(null);
-    setPhase('running');
-
-    const collected: Record<string, PillarScore> = {};
-    let completed = false;
-    try {
-      for await (const ev of streamPostEvents<AssessEvent>(
-        '/assess/stream',
-        {
-          workspace_filter: wsFilter,
-          catalogs: catFilter,
-          schemas: schemaFilter ? [schemaFilter] : [],
-        },
-        undefined,
-        controller.signal
-      )) {
-        if (controller.signal.aborted) return;
-        if (ev.type === 'pillar') {
-          collected[ev.pillar.key] = ev.pillar;
-          setPillarsByKey({ ...collected });
-        } else if (ev.type === 'pillar_progress') {
-          setProgressByKey((prev) => ({ ...prev, [ev.key]: ev.detail }));
-        } else if (ev.type === 'complete') {
-          completed = true;
-          setOverall(ev.overall);
-          setTopGaps(ev.top_gaps);
-          setScorecard({ overall: ev.overall, pillars: ev.pillars, top_gaps: ev.top_gaps });
-          setPhase('done');
-          if (ev.snapshot_id != null) setCurrentId(ev.snapshot_id);
-          refreshHistory();
-        } else if (ev.type === 'error') {
-          setError(ev.error);
-        }
-      }
-      if (controller.signal.aborted) return;
-      if (!completed) setPhase(Object.keys(collected).length > 0 ? 'done' : 'idle');
-    } catch (e) {
-      if (!controller.signal.aborted) {
-        setError((e as Error).message);
-        setPhase(Object.keys(collected).length > 0 ? 'done' : 'idle');
-      }
-    } finally {
-      if (abortRef.current === controller) abortRef.current = null;
+    setExpanded(null);
+    setPhase('idle');
+    if (scope) {
+      pendingPrefillRef.current = {
+        catalogs: scope.catalogs || [],
+        schemas: scope.schemas || [],
+        catalogsDone: false,
+        targetCatalog: null,
+      };
+      // Gate Run (and freeze scope editing) until the scope is restored or the restore
+      // fails, so a run can't be submitted against the transiently-empty (= "all")
+      // catalog filter and the user can't change scope mid-restore.
+      setPrefilling(true);
+      // New object reference so the catalog-options effect refetches and the prefill
+      // is consumed even when the recorded workspace equals the current selection.
+      setWsFilter({
+        mode: scope.workspace_mode === 'exclude' ? 'exclude' : 'include',
+        workspace_ids: [...scope.workspace_ids],
+      });
     }
+    // No recorded scope → cancelPrefill already ungated Run; nothing more to do.
   }
 
   async function loadSnapshot(id: number) {
     if (loadingId) return;
-    // Stop any in-flight run so its events can't mix into the loaded snapshot,
-    // and let a later run() cancel this load the same way.
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
     setLoadingId(id);
     setError(null);
     try {
       const res = await apiGet<SnapshotResponse>(`/assess/snapshot/${id}`);
-      if (controller.signal.aborted) return;
       const sc = res.scorecard;
       setPillarsByKey(Object.fromEntries(sc.pillars.map((p) => [p.key, p])));
       setOverall(sc.overall);
@@ -435,12 +801,9 @@ export default function Scorecard({
       setCurrentId(id);
       setPhase('done');
     } catch (e) {
-      if (controller.signal.aborted) return;
       setError((e as Error).message);
-      setPhase((p) => (p === 'running' ? 'idle' : p));
     } finally {
       setLoadingId(null);
-      if (abortRef.current === controller) abortRef.current = null;
     }
   }
 
@@ -450,8 +813,8 @@ export default function Scorecard({
   const sidebar = (
     <aside className="lg:sticky lg:top-6 self-start space-y-3">
       <button
-        onClick={run}
-        disabled={running}
+        onClick={startNew}
+        disabled={running || busy || prefilling}
         className="btn-primary w-full flex items-center justify-center gap-1.5 text-sm"
       >
         <Plus size={15} /> New assessment
@@ -475,7 +838,11 @@ export default function Scorecard({
             <span className="text-xs text-ink-600">Running… {completedCount}/{totalPillars}</span>
           </div>
         )}
-        {history.length === 0 && !running ? (
+        {historyState === 'unavailable' && !running ? (
+          <p className="text-xs text-amber-700 px-2 py-2" data-testid="history-off-sidebar">
+            {HISTORY_OFF}
+          </p>
+        ) : history.length === 0 && !running ? (
           <p className="text-xs text-ink-400 px-2 py-2">No assessments yet. Run one to get started.</p>
         ) : (
           <div className="space-y-1 max-h-[calc(100vh-220px)] overflow-y-auto">
@@ -485,7 +852,7 @@ export default function Scorecard({
                 <button
                   key={h.id}
                   onClick={() => loadSnapshot(Number(h.id))}
-                  disabled={loadingId != null || running}
+                  disabled={loadingId != null}
                   className={`w-full flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors ${
                     active ? 'border-databricks-400 bg-databricks-50' : 'border-transparent hover:bg-gray-50'
                   }`}
@@ -493,9 +860,11 @@ export default function Scorecard({
                   <span className="text-base font-bold tabular-nums w-8 text-center shrink-0" style={{ color: scoreColor(h.overall_score) }}>
                     {Math.round(h.overall_score)}
                   </span>
-                  <span className="flex-1 min-w-0">
+                  <span className="flex-1 min-w-0" title={scopeDetail(h.scope)}>
                     <span className="block text-xs font-medium text-ink-700 truncate">{fmtWhen(h.created_at)}</span>
-                    <span className="block text-[11px] text-ink-400">Readiness score</span>
+                    <span className="block text-[11px] text-ink-400 truncate" data-testid="history-scope">
+                      {scopeLabel(h.scope)}
+                    </span>
                   </span>
                   {loadingId === h.id && <Loader2 size={13} className="animate-spin text-ink-400 shrink-0" />}
                 </button>
@@ -517,8 +886,9 @@ export default function Scorecard({
         <h2 className="text-xl font-bold text-ink-900">Assess your Genie Ontology readiness</h2>
         <p className="text-sm text-ink-600 mt-2 leading-relaxed">
           This reads your Unity Catalog metadata (catalogs, comments, constraints, metric views,
-          Genie Agents, tags) to score your readiness across seven pillars. It runs read-only as the
-          app's service principal and typically takes 30–60 seconds.
+          Genie Agents, tags) to score your readiness across seven pillars. It is read-only. It reads
+          with your own access when the app can act as you, and as the app's service principal
+          otherwise. A run usually takes a few minutes; fewer catalogs make it faster.
         </p>
       </div>
 
@@ -548,24 +918,26 @@ export default function Scorecard({
           <li className="flex items-start gap-2"><span className="text-ink-300 mt-0.5">•</span><span>A <span className="font-medium">SQL warehouse</span> for the read-only metadata queries.</span></li>
           <li className="flex items-start gap-2"><span className="text-ink-300 mt-0.5">•</span><span>Read access for the app's <span className="font-medium">service principal</span>: <code className="text-xs">USE CATALOG</code> / <code className="text-xs">USE SCHEMA</code> / <code className="text-xs">SELECT</code> on <code className="text-xs">system.information_schema</code>, <code className="text-xs">system.access</code>, <code className="text-xs">system.query</code>, plus the catalogs you want assessed. Deploy applies these automatically; it falls back to each catalog's own <code className="text-xs">information_schema</code> if system tables aren't granted.</span></li>
           <li className="flex items-start gap-2"><span className="text-ink-300 mt-0.5">•</span><span><span className="font-medium">Optional:</span> <code className="text-xs">CAN_RUN</code> on your Genie Agents so the Genie pillar can count and assess them.</span></li>
+          <li className="flex items-start gap-2"><span className="text-ink-300 mt-0.5">•</span><span><span className="font-medium">Optional:</span> <code className="text-xs">MANAGE DISCOVER</code> on the app&apos;s service principal (an account admin grants it in Discover → Manage Domains) so the Domains pillar can read Discover domains. Without it, that pillar is not scored and is left out of the overall score.</span></li>
           <li className="flex items-start gap-2"><span className="text-ink-300 mt-0.5">•</span><span>The <span className="font-medium">Plan</span> tab additionally uses your workspace's Foundation Model API to generate a plan against a saved assessment.</span></li>
         </ul>
         <p className="text-xs text-ink-400 mt-2.5">
           It's read-only and degrades gracefully — any pillar the service principal can't read is
           marked "not available" rather than failing the run.
-          {config.lakebase_enabled && ' Every run is saved to your history.'}
+          {historyState === 'saved' && ' Every run is saved to your history.'}
         </p>
-        {!config.lakebase_enabled && (
+        {historyState === 'not_attached' && (
           <p className="mt-2.5 flex items-start gap-1.5 rounded-md bg-amber-50 border border-amber-200 px-2.5 py-2 text-xs text-amber-800">
             <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-500" />
             <span>
               <span className="font-medium">Assessments aren't saved on this deployment.</span> No
               Lakebase database is attached, so results and generated plans live only in this browser
-              session and are lost on refresh. Lakebase is optional — attach one at deploy time
-              (<code className="text-[11px]">USE_LAKEBASE=true</code>) to persist history per user.
+              session and are lost on refresh. Lakebase is optional — add a Lakebase database to the app
+              as the <code className="text-[11px]">lakebase-db</code> resource to persist history per user.
             </span>
           </p>
         )}
+        {historyState === 'unavailable' && <HistoryOffNotice />}
       </div>
 
       <div className="mt-6 flex flex-col items-center gap-2">
@@ -577,6 +949,7 @@ export default function Scorecard({
             loading={catalogsLoading}
             value={catFilter}
             onChange={setCatFilter}
+            disabled={prefilling}
           />
           <SchemaFilter
             schemas={schemas}
@@ -584,18 +957,43 @@ export default function Scorecard({
             loading={schemasLoading}
             value={schemaFilter}
             onChange={setSchemaFilter}
+            disabled={prefilling}
             locked={!singleCatalog}
           />
         </div>
       </div>
 
       <div className="text-center">
-        {error && (
-          <p className="mt-4 text-sm text-red-600 flex items-center justify-center gap-1.5">
-            <AlertTriangle size={14} /> {error}
+        {error && <ErrorNotice message={error} details={shownDetails} centered />}
+        {notice && <p className="text-sm text-ink-600 mt-3" data-testid="run-notice">{notice}</p>}
+        {conflictRunId && (
+          <div className="mt-3 inline-flex flex-col items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" data-testid="run-conflict">
+            <p>
+              {conflictShared
+                ? 'Another assessment is already running in this workspace. Open it to follow its progress, or stop it.'
+                : 'An assessment is already running. Open it to follow its progress, or stop it.'}
+            </p>
+            <div className="flex items-center gap-2">
+              <button onClick={() => void follow({ attachTo: conflictRunId })} disabled={busy} className="btn-primary py-1 px-3 text-xs disabled:opacity-60">
+                Open it
+              </button>
+              <button onClick={() => void stopRunById(conflictRunId, true)} className="btn-secondary py-1 px-3 text-xs">
+                Stop it
+              </button>
+            </div>
+          </div>
+        )}
+        {prefilling && (
+          <p className="mt-3 flex items-center justify-center gap-1.5 text-sm text-ink-500" data-testid="prefill-restoring">
+            <Loader2 size={14} className="animate-spin text-databricks-500" /> Restoring the previous assessment's scope…
           </p>
         )}
-        <button onClick={run} className="btn-primary mt-4 inline-flex items-center gap-2">
+        <button
+          onClick={run}
+          disabled={busy || prefilling}
+          title={prefilling ? "Restoring the previous assessment's scope…" : undefined}
+          className="btn-primary mt-4 inline-flex items-center gap-2 disabled:opacity-60"
+        >
           <Play size={16} /> Run assessment
         </button>
       </div>
@@ -617,10 +1015,28 @@ export default function Scorecard({
               <div className="mt-2 h-1.5 rounded-full bg-gray-100 overflow-hidden max-w-md">
                 <div
                   className="h-full rounded-full bg-databricks-500 transition-all duration-500"
-                  style={{ width: `${(completedCount / totalPillars) * 100}%` }}
+                  style={{ width: `${progressFraction * 100}%` }}
                 />
               </div>
+              {historyState === 'saved' ? (
+                <p className="text-xs text-ink-500 mt-2">
+                  The assessment keeps running if you close this tab. Reopen the app to see its progress or result.
+                </p>
+              ) : (
+                <p className="text-xs text-amber-700 mt-2" data-testid="run-history-off">
+                  Runs aren't saved on this deployment, so keep this tab open until the assessment finishes.
+                </p>
+              )}
             </div>
+            {activeRunId && (
+              <button
+                onClick={() => void stopRunById(activeRunId, false)}
+                className="btn-secondary py-1 px-3 flex items-center gap-1.5 text-xs shrink-0 self-start"
+                title="Stop this assessment (it is not saved)"
+              >
+                <Square size={12} /> Stop
+              </button>
+            )}
           </div>
         ) : (
           overall && (
@@ -631,9 +1047,14 @@ export default function Scorecard({
                 <Gauge score={overall.score} color={scoreColor(overall.score)} />
                 <div className="flex-1 min-w-0">
                   <div className="flex items-start justify-between gap-3 flex-wrap mb-1">
-                    <div className="flex items-center gap-3 flex-wrap min-w-0">
-                      <h2 className="text-xl font-bold text-ink-900">{overall.readiness_stage}</h2>
-                      <LevelBadge level={overall.level} label={overall.level_label} />
+                    <div className="flex flex-col gap-0.5 min-w-0">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-ink-400">
+                        Readiness for Genie Ontology
+                      </span>
+                      <div className="flex items-center gap-3 flex-wrap">
+                        <h2 className="text-xl font-bold text-ink-900">{overall.readiness_stage}</h2>
+                        <LevelBadge level={overall.level} label={overall.level_label} />
+                      </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
@@ -646,8 +1067,8 @@ export default function Scorecard({
                         {pdfBusy ? 'Exporting…' : 'Export PDF'}
                       </button>
                       <button
-                        onClick={run}
-                        disabled={running}
+                        onClick={startNew}
+                        disabled={running || busy || prefilling}
                         className="btn-primary py-1 px-3 flex items-center gap-1.5 text-xs"
                       >
                         <RefreshCw size={13} /> New assessment
@@ -655,6 +1076,10 @@ export default function Scorecard({
                     </div>
                   </div>
                   <p className="text-sm text-ink-600 leading-relaxed">{overall.readiness_detail}</p>
+                  {overall.readiness_framing && (
+                    <p className="text-xs text-ink-500 leading-relaxed mt-2">{overall.readiness_framing}</p>
+                  )}
+                  <ExcludedPillarsNote excluded={overall.excluded_pillars} />
                   <div className="flex items-center gap-3 flex-wrap mt-2">
                     {config.assess_catalogs.length > 0 && (
                       <p className="text-xs text-ink-400">Assessing catalogs: {config.assess_catalogs.join(', ')}</p>
@@ -674,7 +1099,7 @@ export default function Scorecard({
                   loading={catalogsLoading}
                   value={catFilter}
                   onChange={setCatFilter}
-                  disabled={running}
+                  disabled={running || prefilling}
                 />
                 <SchemaFilter
                   schemas={schemas}
@@ -682,7 +1107,7 @@ export default function Scorecard({
                   loading={schemasLoading}
                   value={schemaFilter}
                   onChange={setSchemaFilter}
-                  disabled={running}
+                  disabled={running || prefilling}
                   locked={!singleCatalog}
                 />
               </div>
@@ -710,20 +1135,43 @@ export default function Scorecard({
             </ResponsiveContainer>
           </div>
 
-          {config.lakebase_enabled && trendData.length > 1 && (
+          {config.lakebase_enabled && trendScopes.some((o) => o.runs > 1) && (
             <div className="card p-5">
               <div className="flex items-center gap-2 mb-2">
                 <TrendingUp size={15} className="text-databricks-500" />
                 <h3 className="text-sm font-semibold text-ink-700">Readiness over time</h3>
+                {trendScopes.length > 1 ? (
+                  <select
+                    value={trendScope ?? ''}
+                    onChange={(e) => setPickedTrendScope(e.target.value || null)}
+                    data-testid="trend-scope"
+                    title="Only runs with the same scope are compared"
+                    className="ml-auto max-w-[180px] rounded-md border border-gray-200 bg-white px-2 py-1 text-[11px] text-ink-600"
+                  >
+                    {trendScopes.map((o) => (
+                      <option key={o.hash} value={o.hash}>{`${o.label} (${o.runs})`}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="ml-auto text-[11px] text-ink-400 truncate">
+                    {scopeLabel(history.find((h) => h.scope_hash === trendScope)?.scope)}
+                  </span>
+                )}
               </div>
-              <ResponsiveContainer width="100%" height={140}>
-                <LineChart data={trendData} margin={{ top: 5, right: 10, left: -20, bottom: 0 }}>
-                  <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#97afb2' }} />
-                  <YAxis domain={[0, 100]} tick={{ fontSize: 10, fill: '#97afb2' }} />
-                  <Tooltip />
-                  <Line type="monotone" dataKey="score" stroke="#FF3621" strokeWidth={2} dot={{ r: 3 }} />
-                </LineChart>
-              </ResponsiveContainer>
+              {trendData.length > 1 ? (
+                <ResponsiveContainer width="100%" height={140}>
+                  <LineChart data={trendData} margin={{ top: 5, right: 10, left: -20, bottom: 0 }}>
+                    <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#97afb2' }} />
+                    <YAxis domain={[0, 100]} tick={{ fontSize: 10, fill: '#97afb2' }} />
+                    <Tooltip />
+                    <Line type="monotone" dataKey="score" stroke="#FF3621" strokeWidth={2} dot={{ r: 3 }} />
+                  </LineChart>
+                </ResponsiveContainer>
+              ) : (
+                <p className="text-xs text-ink-400 py-6 text-center" data-testid="trend-single-run">
+                  Only one run has this scope so far. Run again with the same catalogs to see a trend.
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -743,6 +1191,12 @@ export default function Scorecard({
                   <span>
                     <span className="font-medium text-ink-800">{g.pillar}:</span>{' '}
                     <span className="text-ink-600">{g.gap}</span>
+                    {g.impact && (
+                      <span className="block text-xs text-ink-500 mt-0.5 leading-relaxed">
+                        <span className="font-medium text-ink-600">Impact for Genie Ontology: </span>
+                        {g.impact}
+                      </span>
+                    )}
                   </span>
                 </li>
               ))}
@@ -790,23 +1244,37 @@ export default function Scorecard({
                 className="w-full flex items-center gap-4 px-4 py-3 text-left hover:bg-gray-50 transition-colors"
               >
                 <div className="w-12 text-center shrink-0">
-                  <div className="text-lg font-bold tabular-nums" style={{ color: scoreColor(p.score) }}>
-                    {Math.round(p.score)}
-                  </div>
+                  {p.score_excluded ? (
+                    <div className="text-lg font-bold text-ink-400" title={NOT_SCORED_EXPLAINER}>
+                      —
+                    </div>
+                  ) : (
+                    <div className="text-lg font-bold tabular-nums" style={{ color: scoreColor(p.score) }}>
+                      {Math.round(p.score)}
+                    </div>
+                  )}
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-semibold text-ink-900">{p.name}</span>
-                    <LevelBadge level={p.level} label={p.level_label} />
-                    {!p.available && <span className="text-[11px] text-ink-400 italic">not available</span>}
+                    {!p.score_excluded && <LevelBadge level={p.level} label={p.level_label} />}
+                    {p.score_excluded ? (
+                      <span className="text-[11px] text-ink-500 italic">not scored</span>
+                    ) : (
+                      !p.available && <span className="text-[11px] text-ink-400 italic">not available</span>
+                    )}
                     {p.identity && <IdentityBadge identity={p.identity} />}
                   </div>
-                  <p className="text-xs text-ink-500 mt-0.5 truncate">{p.short}</p>
+                  <p className="text-xs text-ink-500 mt-0.5 truncate">
+                    {p.score_excluded ? p.score_excluded_reason || NOT_SCORED_EXPLAINER : p.short}
+                  </p>
                 </div>
                 <div className="hidden sm:block w-24 shrink-0">
-                  <div className="h-1.5 rounded-full bg-gray-100 overflow-hidden">
-                    <div className="h-full rounded-full" style={{ width: `${p.score}%`, backgroundColor: s.hex }} />
-                  </div>
+                  {!p.score_excluded && (
+                    <div className="h-1.5 rounded-full bg-gray-100 overflow-hidden">
+                      <div className="h-full rounded-full" style={{ width: `${p.score}%`, backgroundColor: s.hex }} />
+                    </div>
+                  )}
                 </div>
                 <ChevronDown size={18} className={`shrink-0 text-ink-400 transition-transform ${open ? 'rotate-180' : ''}`} />
               </button>
@@ -816,11 +1284,8 @@ export default function Scorecard({
         })}
       </div>
 
-      {error && (
-        <p className="text-sm text-red-600 flex items-center gap-1.5">
-          <AlertTriangle size={14} /> {error}
-        </p>
-      )}
+      {notice && <p className="text-sm text-ink-600" data-testid="run-notice">{notice}</p>}
+      {error && <ErrorNotice message={error} details={shownDetails} />}
     </div>
   );
 

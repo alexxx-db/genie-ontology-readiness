@@ -23,9 +23,11 @@ import uuid
 from html.parser import HTMLParser
 from typing import Optional
 
-import aiohttp
+import asyncio
 
-from server.user_agent import with_ua
+from databricks.sdk.errors import Unauthenticated
+
+from server.sdk_client import async_call, workspace_client_for_token
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,13 @@ class RedactingFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
+            if record.name == "uvicorn.access" and isinstance(record.args, tuple):
+                # uvicorn's AccessFormatter unpacks record.args (client, method, path,
+                # version, status) and never reads msg, so the args must keep their
+                # shape (#139). Each field is redacted on its own: a request line is
+                # one path, so a secret in it is still matched.
+                record.args = tuple(redact(a) if isinstance(a, str) else a for a in record.args)
+                return True
             record.msg = redact(record.getMessage())
             record.args = ()
             if record.exc_info:
@@ -342,40 +351,28 @@ async def _identity_from_token(token: str) -> Optional[str]:
         if age < (_IDENTITY_TTL if hit[1] else _IDENTITY_NEGATIVE_TTL):
             return hit[1]
 
-    from server.config import get_workspace_host
+    async def lookup():
+        w = await workspace_client_for_token(token)
+        return await async_call(w.current_user.me)
 
-    host = get_workspace_host()
-    if not host:
-        _remember_identity(fingerprint, None)
-        return None
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_IDENTITY_LOOKUP_TIMEOUT), headers=with_ua()) as session:
-            async with session.get(
-                f"{host}/api/2.0/preview/scim/v2/Me",
-                headers={"Authorization": f"Bearer {token}"},
-            ) as response:
-                # Only 401 (token invalid/forged) fails closed. 403 means a genuine token
-                # lacking a scope for this lookup; treating that as fatal would lock out
-                # every user on such workspaces, so it falls back like a transient error.
-                if response.status == 401:
-                    logger.warning("identity lookup rejected the forwarded token (%s)", response.status)
-                    _remember_identity(fingerprint, _TOKEN_REJECTED)
-                    return _TOKEN_REJECTED
-                if response.status != 200:
-                    logger.warning("identity lookup returned %s; falling back to the forwarded header",
-                                   response.status)
-                    _remember_identity(fingerprint, None)
-                    return None
-                data = await response.json()
+        user = await asyncio.wait_for(lookup(), timeout=_IDENTITY_LOOKUP_TIMEOUT)
+    except Unauthenticated:
+        # Only 401 (token invalid/forged) fails closed. 403 (PermissionDenied) means a
+        # genuine token lacking a scope for this lookup; treating that as fatal would
+        # lock out every user on such workspaces, so it falls back like a transient error.
+        logger.warning("identity lookup rejected the forwarded token (401)")
+        _remember_identity(fingerprint, _TOKEN_REJECTED)
+        return _TOKEN_REJECTED
     except Exception as e:
         logger.warning(f"identity lookup failed ({type(e).__name__}); falling back to the forwarded header")
         _remember_identity(fingerprint, None)
         return None
 
-    identity = (data.get("userName") or "").strip().lower()
+    identity = (user.user_name or "").strip().lower()
     if not identity:
-        emails = data.get("emails") or []
-        identity = next((e.get("value", "") for e in emails if e.get("primary")), "").strip().lower()
+        emails = user.emails or []
+        identity = next(((e.value or "") for e in emails if e.primary), "").strip().lower()
     if not identity:
         _remember_identity(fingerprint, None)
         return None

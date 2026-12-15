@@ -4,7 +4,7 @@ Set GENIE_SPACE_ID to enable. Used in pillar 5 to demonstrate live value.
 """
 
 import logging
-import aiohttp
+import asyncio
 
 from typing import Optional
 
@@ -12,8 +12,8 @@ from fastapi import APIRouter, Depends, Header
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from server.config import get_workspace_host, get_auth_headers, set_user_token, GENIE_SPACE_ID
-from server.user_agent import with_ua
+from server.config import set_user_token, GENIE_SPACE_ID
+from server.sdk_client import async_call, workspace_client
 from server.genie_client import (
     GENIE_IDENTITY_REQUIRED,
     GenieIdentityUnavailable,
@@ -44,24 +44,18 @@ class GenieMessageRequest(BaseModel):
 
 
 @router.get("/genie/spaces")
-async def list_genie_agents(principal: str = Depends(current_principal)):
-    """List Genie Agents visible to the app (for the pillar 5 detail view).
-
-    Runs as the app SP: the ``sql`` user scope doesn't cover the Genie REST API,
-    so a forwarded viewer token would just be rejected here.
-    """
-    host = get_workspace_host()
-    headers = get_auth_headers(force_sp=True)
-    if not host or not headers:
-        return {"spaces": [], "note": "Workspace credentials unavailable."}
+async def list_genie_agents(
+    principal: str = Depends(current_principal),
+    x_forwarded_access_token: Optional[str] = Header(default=None),
+):
+    """List Genie Agents visible to the app (for the pillar 5 detail view)."""
+    set_user_token(x_forwarded_access_token)
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), headers=with_ua()) as session:
-            async with session.get(f"{host}/api/2.0/genie/spaces", headers=headers, params={"page_size": 100}) as resp:
-                if resp.status != 200:
-                    return {"spaces": [], "note": f"Genie API returned {resp.status}"}
-                data = await resp.json()
-                raw = data.get("spaces", []) or data.get("data", []) or []
-                return {"spaces": [{"id": s.get("space_id") or s.get("id"), "title": s.get("title") or s.get("name")} for s in raw]}
+        w = await workspace_client()
+        spaces = await asyncio.wait_for(
+            async_call(lambda: list(w.genie.list_spaces())), timeout=30,
+        )
+        return {"spaces": [{"id": s.space_id, "title": s.title} for s in spaces]}
     except Exception as e:
         # The exception text can quote the upstream response body; return a
         # reference to the (redacted) server log instead (CWE-209).
