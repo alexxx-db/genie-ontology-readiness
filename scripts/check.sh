@@ -9,14 +9,16 @@
 #   3. frontend build-artifact assertion
 #   4. python lint (ruff)
 #   5. python tests (pytest)
-#   6. compliance / secrets-and-raw-data scan
-#   7. cross-cloud doc-link coverage (OPT-IN — makes network calls, so it is off
+#   6. skill docs in sync with the App's signal spec (render_skill.py --check)
+#   7. compliance / secrets-and-raw-data scan
+#   8. cross-cloud doc-link coverage (OPT-IN — makes network calls, so it is off
 #      by default to keep this gate hermetic/offline; enable when cutting a release)
 #
 # Usage:  bash scripts/check.sh
-#         GOR_VERIFY_DOC_LINKS=1 bash scripts/check.sh   # also run step 7 (needs network)
+#         GOR_VERIFY_DOC_LINKS=1 bash scripts/check.sh   # also run step 8 (needs network)
 # Exits non-zero on the first failing gate.
 set -euo pipefail
+PY="${PYTHON:-python3}"  # the interpreter for the backend steps (e.g. a venv)
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
@@ -35,30 +37,45 @@ popd >/dev/null
 
 step "Backend: install deps (app requirements + tooling)"
 # The backend test suite (tests/ + app/server/test_*.py) imports the app's
-# runtime deps (fastapi, aiohttp, databricks-sdk, ...), so the gate must
+# runtime deps (fastapi, aiohttp, databricks-sdk, ...) plus httpx for
+# starlette's TestClient, so the gate must
 # provision them before collecting — mirror the frontend's `npm ci`. Best-effort
 # so a machine without a writable pip env degrades to the skips below rather than
 # aborting; use a venv/uv if this warns (e.g. PEP 668 externally-managed).
-python3 -m pip install -q -r app/requirements.txt ruff pytest pypdf httpx2 || \
-  echo "  (warning) backend dep install failed — ruff/pytest may be skipped below" >&2
+"$PY" -m pip install -q -r requirements-dev.txt || \
+  echo "  (warning) backend dep install failed — use a venv: PYTHON=.venv/bin/python bash scripts/check.sh" >&2
+
+# A missing tool fails the gate: a skipped lint or test run must never read as "All checks
+# passed". Set GOR_ALLOW_SKIPS=1 to skip a missing tool on purpose (it is still reported).
+missing_tool() {
+  if [ "${GOR_ALLOW_SKIPS:-0}" = "1" ]; then
+    echo "  (skipped) $1 is not installed for $PY (GOR_ALLOW_SKIPS=1)" >&2
+  else
+    echo "FAIL: $1 is not installed for $PY. Install requirements-dev.txt, or set PYTHON to a venv." >&2
+    exit 1
+  fi
+}
 
 step "Backend: ruff lint"
 if command -v ruff >/dev/null 2>&1; then
   ruff check app scripts
+elif "$PY" -c "import ruff" >/dev/null 2>&1; then
+  "$PY" -m ruff check app scripts
 else
-  python3 -m ruff check app scripts 2>/dev/null || {
-    echo "ruff not installed — 'pip install ruff' (or 'pipx install ruff'). Skipping lint." >&2
-  }
+  missing_tool ruff
 fi
 
 step "Backend: pytest"
-if command -v pytest >/dev/null 2>&1; then
-  pytest -q
+if "$PY" -c "import pytest" >/dev/null 2>&1; then
+  "$PY" -m pytest -q   # a test failure fails the gate (set -e)
 else
-  python3 -m pytest -q 2>/dev/null || {
-    echo "pytest not installed — 'pip install pytest'. Skipping tests." >&2
-  }
+  missing_tool pytest
 fi
+
+step "Skill: generated docs match the App spec"
+# skills/genie-ontology-readiness/ is rendered in part from app/server/pillars.py +
+# signal_spec.py (#108). Fails with a diff when someone edits one side only.
+python3 scripts/render_skill.py --check
 
 step "Compliance: secrets / raw-data scan"
 bash scripts/__tests__/compliance_scan.test.sh

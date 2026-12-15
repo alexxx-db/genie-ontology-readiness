@@ -18,6 +18,7 @@ import re
 from typing import Optional
 
 from server.pillars import PILLAR_KEYS
+from server.scope import same_scope
 
 
 def _numeric(value) -> Optional[float]:
@@ -161,11 +162,7 @@ def _ordered_keys(base_pillars: dict, cur_pillars: dict) -> list[str]:
 
 
 def _overall_diff(base_over: dict, cur_over: dict) -> dict:
-    """Overall-score delta plus any level/stage crossing.
-
-    The overall is computed over available pillars only, so when the two runs
-    covered different weight (a pillar became (un)readable) the delta mixes a
-    real change with a coverage change — ``coverage_changed`` flags that."""
+    """Overall-score delta plus any level/stage crossing."""
     b_score = base_over.get("score")
     c_score = cur_over.get("score")
     delta = None
@@ -197,11 +194,18 @@ def _overall_diff(base_over: dict, cur_over: dict) -> dict:
         "current_level_label": cur_over.get("level_label") or "",
         "level_change": level_change,
         "stage_change": stage_change,
-        "coverage_changed": bool(
-            base_over.get("coverage") and cur_over.get("coverage")
-            and base_over["coverage"].get("available_weight") != cur_over["coverage"].get("available_weight")
-        ),
     }
+
+
+def _excluded_names(overall: dict) -> dict:
+    return {e.get("key"): e.get("name") for e in (overall.get("excluded_pillars") or [])
+            if isinstance(e, dict) and e.get("key")}
+
+
+def _not_scored_changed(base_over: dict, cur_over: dict) -> list[str]:
+    """Names of the pillars that are not scored in exactly one of the two runs."""
+    b, c = _excluded_names(base_over), _excluded_names(cur_over)
+    return sorted({**b, **c}[k] or k for k in set(b) ^ set(c))
 
 
 def compare_snapshots(baseline: dict, current: dict) -> dict:
@@ -227,29 +231,26 @@ def compare_snapshots(baseline: dict, current: dict) -> dict:
         for status in ("improved", "regressed", "unchanged", "new", "removed", "unavailable")
     }
 
-    # Runs over different catalogs/schemas/workspaces or identities measure
-    # different populations; flag it rather than present the diff as like-for-like.
-    # Older snapshots carry no scope — unknown, so not flagged.
-    base_scope, cur_scope = base_sc.get("scope"), cur_sc.get("scope")
-    mismatch_fields = sorted(
-        k for k in set(base_scope or {}) | set(cur_scope or {})
-        if base_scope and cur_scope and base_scope.get(k) != cur_scope.get(k)
-    )
-
     return {
-        "scope_mismatch": bool(mismatch_fields),
-        "scope_mismatch_fields": mismatch_fields,
         "baseline": {
             "id": baseline.get("id"),
             "created_at": baseline.get("created_at"),
             "overall": base_sc.get("overall") or {},
+            "scope": baseline.get("scope"),
         },
         "current": {
             "id": current.get("id"),
             "created_at": current.get("created_at"),
             "overall": cur_sc.get("overall") or {},
+            "scope": current.get("scope"),
         },
         "overall": _overall_diff(base_sc.get("overall") or {}, cur_sc.get("overall") or {}),
+        # Pillars left out of one run's overall score but not the other's (e.g. Domains without
+        # MANAGE DISCOVER): the overall delta then partly reflects which pillars were averaged.
+        "not_scored_changed": _not_scored_changed(base_sc.get("overall") or {}, cur_sc.get("overall") or {}),
         "pillars": pillars,
         "summary": summary,
+        # #89: True / False, or None when either run predates saved scopes. The UI
+        # warns on False: a delta between different scopes isn't a trend.
+        "same_scope": same_scope(baseline.get("scope_hash"), current.get("scope_hash")),
     }

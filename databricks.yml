@@ -5,13 +5,14 @@ bundle:
 # Genie Ontology / Unity Catalog Business Semantics and generates tailored
 # enablement plans. It READS the existing environment — it does not seed data.
 
-# The built frontend (app/frontend/dist) and the rendered app/app.yml are
+# The built frontend (app/frontend/dist) and the rendered app/app.yaml are
 # .gitignored (build artifact / workspace-specific), but the app needs both at
 # runtime — force-include them in the deploy sync. node_modules stays excluded.
 sync:
   include:
     - app/frontend/dist/**
-    - app/app.yml
+    # app/app.yaml is tracked (it has no workspace values); the rendered copy is
+    # written only during a CLI publish and restored afterwards.
 
 variables:
   warehouse_id:
@@ -35,7 +36,7 @@ variables:
 resources:
   apps:
     ontology_readiness:
-      # App name is fixed PER TARGET (see the `targets:` block below), NOT a
+      # App name is fixed PER TARGET for dev/stg/prod (see below), NOT a
       # variable — so it cannot be overridden with `--var app_name=…`. That
       # override, combined with shared Terraform state, is what let a deploy
       # rename/destroy another environment's app. `bundle deploy -t <target>`
@@ -52,13 +53,19 @@ resources:
       # metadata reads as the *viewing user* (their UC permissions) instead of the
       # app SP, so it inherits their catalog access. Requires the workspace admin
       # to enable user authorization (Public Preview). The app degrades to the SP
-      # when no user token is forwarded. `sql` covers warehouse/UC reads.
+      # when no user token is forwarded. `sql` covers warehouse/UC reads; `genie`
+      # lets the opt-in live Genie-MCP answer-quality probe (#91, PROBE_GENIE_MCP)
+      # call each agent's managed MCP server on-behalf-of the viewer (diagnostic
+      # only — off by default, never scored).
       # (iam.current-user:read / iam.access-control:read are auto-added defaults —
       # don't list them here; they aren't settable user_api_scopes.)
-      # NOTE: bundle deploy sets user_api_scopes on app *create*; to add it to an
-      # already-created app, run: databricks apps update <name> --json '{... "user_api_scopes":["sql"] ...}'.
+      # NOTE: bundle deploy sets user_api_scopes on app *create* ONLY; to add a scope
+      # to an already-created app, run:
+      #   databricks apps update <name> --json '{... "user_api_scopes":["sql","genie"] ...}'
+      # (preserve the warehouse resource and git config in that same body).
       user_api_scopes:
         - sql
+        - genie
       resources:
         - name: sql-warehouse
           sql_warehouse:
@@ -77,9 +84,14 @@ resources:
 targets:
   # Each environment is its OWN target, so it gets its OWN bundle/Terraform state
   # (…/.bundle/${bundle.name}/<target>) and pins its own app name via a resource
-  # override (not a variable — there is nothing to `--var`). A `bundle deploy` to
-  # one target therefore can NEVER rename or destroy another target's app — the
+  # override (literal for dev/stg/prod).
+  # A `bundle deploy` to one target therefore can NEVER rename or destroy
+  # another target's app — the
   # shared-state footgun that silently deletes apps.
+  #
+  # Contributor previews are NOT a bundle target: scripts/preview.sh deploys a
+  # stateless gor-pr-<slug> app directly from a Git ref (Databricks builds the
+  # frontend server-side), so there is no preview target or dist sync to manage.
   #
   # Routine redeploys should use `databricks apps deploy <name>` (code-only,
   # non-destructive, needs no bundle state); reserve `bundle deploy` for the

@@ -2,7 +2,6 @@
 and export a scorecard as a branded PDF."""
 
 import asyncio
-import json
 import logging
 from datetime import datetime, timezone
 from typing import Optional
@@ -12,17 +11,21 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from server.assessment.compare import compare_snapshots
-from server.assessment.scoring import run_assessment, run_assessment_stream
+from server.assessment import runs
+from server.assessment.scoring import run_assessment, run_single_pillar, UnknownPillar
+from server.impact import OVERALL_FRAMING, pillar_impact
+from server.pillars import PILLAR_KEYS
 from server.routes._shared import _cache_get, _cache_set, current_principal
-from server.config import set_user_token, get_user_token
+from server.security import UNATTRIBUTED_PRINCIPAL, safe_error
+from server.config import ASSESS_CATALOGS, set_user_token
 from server.pdf import (
     build_pdf_document,
     markdown_to_safe_html,
     pdf_export_unavailable_response,
     render_pdf_response_async,
 )
-from server.workspace_filter import set_workspace_filter, set_catalog_scope, set_schema_scope
-from server.security import safe_error
+from server.workspace_filter import set_workspace_filter, set_catalog_scope, set_schema_scope, resolve_workspace_filter
+from server.scope import normalize_scope
 from server import snapshots
 
 logger = logging.getLogger(__name__)
@@ -40,13 +43,13 @@ _MAX_ASSESS_TITLE = 200
 
 
 class WorkspaceFilterModel(BaseModel):
-    mode: str = "include"  # "include" | "exclude"
+    mode: str = "include"  # "include" | "exclude" | "all"
     workspace_ids: list[str] = []
 
 
 class AssessRequest(BaseModel):
     # Which workspaces the activity-based signals (Genie/Adoption/lineage) should
-    # scope to. None / empty ids → all workspaces. Metastore-scoped pillars ignore it.
+    # scope to. None / empty ids → the app workspace; mode="all" opts out. Metastore-scoped pillars ignore it.
     workspace_filter: Optional[WorkspaceFilterModel] = None
     # Which catalogs the metadata pillars should assess. Empty → derive from the
     # selected workspaces' bindings (or enumerate all visible catalogs).
@@ -54,6 +57,25 @@ class AssessRequest(BaseModel):
     # Optional schema allowlist. Applied only when ``catalogs`` resolves to a
     # single catalog (the UI only offers this after picking one catalog).
     schemas: list[str] = []
+    # Per-request behavior-flag overrides (#190). Each is None by default, meaning
+    # "keep the deployed default"; a value overrides it for this run/call only
+    # (effective = request -> deployed default; see server.behavior_flags). force_sp
+    # stays under the unchanged OBO-first / SP-fallback identity policy.
+    force_sp: Optional[bool] = None
+    assess_uc_pages: Optional[bool] = None
+    probe_genie_mcp: Optional[bool] = None
+
+
+def _behavior_from(req: Optional[AssessRequest]) -> dict:
+    """The per-request behavior-flag overrides as a dict for ``runs.start_run`` /
+    ``run_single_pillar`` (None entries keep the deployed default)."""
+    if req is None:
+        return {}
+    return {
+        "force_sp": req.force_sp,
+        "assess_uc_pages": req.assess_uc_pages,
+        "probe_genie_mcp": req.probe_genie_mcp,
+    }
 
 
 @router.get("/assess")
@@ -67,19 +89,20 @@ async def assess_get(
     """Quick technical-only assessment. Cached briefly. Not persisted.
 
     Optional ``?workspace_ids=<comma,sep>&workspace_mode=include|exclude`` scopes the
-    activity signals and ``?catalogs=<comma,sep>`` scopes the metadata pillars (mainly
+    activity signals (``workspace_mode=all`` explicitly includes all workspaces;
+    omitted/empty ids default to the app workspace). ``?catalogs=<comma,sep>`` scopes the metadata pillars (mainly
     for headless/testing; the UI uses the stream body). ``?schemas=<comma,sep>``
     further scopes those pillars when a single catalog is in scope."""
     set_user_token(x_forwarded_access_token)
     ids = [w.strip() for w in (workspace_ids or "").split(",") if w.strip()]
     cat_scope = [c.strip() for c in (catalogs or "").split(",") if c.strip()]
     sch_scope = [s.strip() for s in (schemas or "").split(",") if s.strip()]
-    set_workspace_filter({"mode": workspace_mode, "workspace_ids": ids} if ids else None)
+    set_workspace_filter({"mode": workspace_mode, "workspace_ids": ids})
     set_catalog_scope(cat_scope or None)
     set_schema_scope(sch_scope or None)
     # Only cache the SP-run result with no filter; a per-user (OBO) or filtered/scoped
     # run is scoped and must not be shared from the cache.
-    cacheable = not x_forwarded_access_token and not ids and not cat_scope and not sch_scope
+    cacheable = not x_forwarded_access_token and not ids and workspace_mode != "all" and not cat_scope and not sch_scope
     if cacheable:
         cached = _cache_get("assess:technical")
         if cached is not None:
@@ -90,16 +113,153 @@ async def assess_get(
     return result
 
 
-def _run_scope(wsf: Optional[dict], cat_scope, sch_scope) -> dict:
-    """Normalized scope of one run (order-insensitive). Call after set_user_token:
-    get_user_token() is None under FORCE_SP or with no forwarded token → SP."""
-    ids = sorted((wsf or {}).get("workspace_ids") or [])
-    return {
-        "catalogs": sorted(cat_scope or []),
-        "schemas": sorted(sch_scope or []),
-        "workspace_filter": {"mode": wsf.get("mode", "include"), "workspace_ids": ids} if ids else None,
-        "identity_mode": "obo" if get_user_token() else "sp",
-    }
+def _scope_from(req: Optional[AssessRequest]) -> tuple[Optional[dict], Optional[list[str]], Optional[list[str]]]:
+    wsf = req.workspace_filter.model_dump() if req and req.workspace_filter else None
+    cat_scope = list(req.catalogs) if req and req.catalogs else None
+    sch_scope = list(req.schemas) if req and req.schemas else None
+    return wsf, cat_scope, sch_scope
+
+
+def _run_scope(wsf: Optional[dict], cat_scope: Optional[list[str]], sch_scope: Optional[list[str]]) -> dict:
+    """The scope saved with the snapshot, so the trend and Compare line up
+    like-for-like runs (#89). The scope as requested and resolved by config (request
+    catalogs > workspace bindings, captured by the workspace ids > ASSESS_CATALOGS >
+    all), not the final readable-catalog list, which would change whenever a catalog
+    is created."""
+    resolved = resolve_workspace_filter(wsf)
+    return normalize_scope(cat_scope, sch_scope, resolved, env_catalogs=ASSESS_CATALOGS)
+
+
+# SSE responses must reach the browser as they are written, not buffered.
+_SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+
+@router.post("/assess/runs")
+async def assess_run_start(
+    req: AssessRequest = Body(default=AssessRequest()),
+    wait: float = 0,
+    principal: str = Depends(current_principal),
+    x_forwarded_access_token: Optional[str] = Header(default=None),
+):
+    """Start an assessment in the background. Returns ``{"run_id": ...}``.
+
+    Read its events with ``GET /assess/runs/{run_id}/events`` (SSE progress), or poll
+    ``GET /assess/runs/{run_id}`` (status) and ``GET /assess/runs/{run_id}/result``
+    (the final scorecard) with no SSE. The run is not tied to one request, so it
+    survives the Apps proxy's ~300s cut on streamed responses, and it keeps going when
+    the browser goes away. Every completed run is auto-saved to the user's history
+    (when Lakebase is enabled).
+
+    Optional ``?wait=<seconds>`` blocks (bounded by ``GOR_MAX_RUN_SECONDS``) for the
+    run to finish and returns the scorecard inline when it does — a one-call "run +
+    wait" for test scripts that don't want to parse SSE. If the wait elapses first,
+    the run keeps going and the status JSON is returned (poll ``…/result`` after).
+
+    Per-request behavior-flag overrides (``force_sp``, ``assess_uc_pages``,
+    ``probe_genie_mcp``) on the body apply to this run only.
+
+    One run per user at a time: while one is working this returns 409 with its
+    ``run_id``, so the page can open it (``GET /assess/runs/active``) or stop it."""
+    wsf, cat_scope, sch_scope = _scope_from(req)
+    # Without a forwarded identity every request is the shared bucket: one slot for the
+    # whole workspace (the users cannot be told apart, so the slot is shared by all).
+    try:
+        run = runs.start_run(principal, x_forwarded_access_token, wsf, cat_scope, sch_scope,
+                             scope=_run_scope(wsf, cat_scope, sch_scope),
+                             keep_going=await snapshots.saves_history(),
+                             behavior=_behavior_from(req))
+    except runs.ActiveRunExists as e:
+        return JSONResponse(
+            {"error": "An assessment is already running. Open it, or stop it first.", "run_id": e.run_id},
+            status_code=409,
+        )
+    if wait and wait > 0:
+        await runs.wait_for_done(run, wait)
+        result = runs.run_result(run)
+        if result is not None:
+            return result
+        return JSONResponse(runs.run_status(run), status_code=202)
+    return {"run_id": run.id}
+
+
+@router.get("/assess/runs/active")
+async def assess_run_active(principal: str = Depends(current_principal)):
+    """The current user's assessment run that is still working, so the page can
+    show its progress again after a reload. ``run_id`` is null when there is none."""
+    # ``viewer`` ties a remembered run id to this user; ``shared`` marks the one slot that
+    # all users share when no identity is forwarded (the page words its notice for that).
+    shared = principal == UNATTRIBUTED_PRINCIPAL
+    run = runs.active_run(principal)
+    if run is None:
+        return {"run_id": None, "viewer": principal, "shared": shared}
+    return {"run_id": run.id, "elapsed_s": round(run.elapsed(), 1), "viewer": principal, "shared": shared}
+
+
+_RUN_GONE = ("This assessment run is no longer available. It expired, or the app restarted. "
+             "Start a new assessment.")
+
+
+@router.get("/assess/runs/{run_id}")
+async def assess_run_status(run_id: str, principal: str = Depends(current_principal)):
+    """Machine-readable status for a run, with no SSE parsing (#190).
+
+    ``{run_id, state, elapsed_s, error, scope, scope_hash}`` where ``state`` is one of
+    ``running`` / ``finished`` / ``cancelled`` / ``error``. 404 when the run is
+    unknown, expired, or not this caller's."""
+    run = runs.get_run(run_id, principal)
+    if run is None:
+        return JSONResponse({"error": _RUN_GONE}, status_code=404)
+    runs.touch(run)
+    return runs.run_status(run)
+
+
+@router.get("/assess/runs/{run_id}/result")
+async def assess_run_result(run_id: str, wait: float = 0, principal: str = Depends(current_principal)):
+    """The final scorecard held on the run object, with no SSE and no Lakebase
+    dependency (#190): ``{run_id, overall, pillars, top_gaps, scope, scope_hash}``
+    (plus ``snapshot_id`` / ``snapshot_saved`` when history is on). Stays readable for
+    the run's retained lifetime regardless of history.
+
+    Optional ``?wait=<seconds>`` long-polls (bounded by ``GOR_MAX_RUN_SECONDS``) for a
+    still-running assessment to finish. When the run is still running after the wait,
+    returns the status JSON with HTTP 202 so the caller can poll again."""
+    run = runs.get_run(run_id, principal)
+    if run is None:
+        return JSONResponse({"error": _RUN_GONE}, status_code=404)
+    if wait and wait > 0 and not run.done:
+        await runs.wait_for_done(run, wait)
+    else:
+        runs.touch(run)
+    result = runs.run_result(run)
+    if result is not None:
+        return result
+    # No scorecard: either still running (long-poll elapsed) or the run failed/stopped.
+    return JSONResponse(runs.run_status(run), status_code=202)
+
+
+@router.get("/assess/runs/{run_id}/events")
+async def assess_run_events(run_id: str, after: int = 0, principal: str = Depends(current_principal)):
+    """SSE window of a run's events, from event ``after`` on. Sends a keepalive
+    comment every few seconds. Ends with ``{"type":"end"}`` when the run is done,
+    or ``{"type":"reconnect","next":n}`` when the client must reconnect with
+    ``after=n``."""
+    run = runs.get_run(run_id, principal)
+    if run is None:
+        return JSONResponse(
+            {"error": "This assessment run is no longer available. It expired, or the app restarted. "
+                      "Start a new assessment."},
+            status_code=404,
+        )
+    return StreamingResponse(runs.stream_events(run, after), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+
+@router.delete("/assess/runs/{run_id}")
+async def assess_run_cancel(run_id: str, principal: str = Depends(current_principal)):
+    """Stop a run that is still working. 404 when there is nothing to stop (it
+    already finished, is saving its result, or is not this user's)."""
+    if not runs.cancel_run(run_id, principal):
+        return JSONResponse({"error": "This assessment is no longer running."}, status_code=404)
+    return {"cancelled": True}
 
 
 @router.post("/assess/stream")
@@ -108,52 +268,65 @@ async def assess_stream(
     principal: str = Depends(current_principal),
     x_forwarded_access_token: Optional[str] = Header(default=None),
 ):
-    """Stream the assessment: one SSE event per pillar as it completes, then a
-    final 'complete' event with the overall score + top gaps. Every completed run
-    is auto-saved to the user's history (when Lakebase is enabled).
+    """One-request stream of a whole assessment (kept for headless callers).
+
+    Same events as before, now with keepalives. The run stops when the client
+    disconnects. Behind the Apps proxy a long run can still be cut at ~300s; the
+    UI uses ``/assess/runs`` instead, which reconnects.
 
     Body: {"workspace_filter": {"mode": "include"|"exclude", "workspace_ids": [...]}}
     scopes the activity-based signals; omit / empty for all workspaces."""
+    wsf, cat_scope, sch_scope = _scope_from(req)
+    # Not exclusive: a script must not cancel the same user's run in the browser.
+    run = runs.start_run(principal, x_forwarded_access_token, wsf, cat_scope, sch_scope, exclusive=False,
+                         scope=_run_scope(wsf, cat_scope, sch_scope), keep_going=False)
+    return StreamingResponse(runs.stream_whole_run(run), media_type="text/event-stream", headers=_SSE_HEADERS)
 
-    wsf = req.workspace_filter.model_dump() if req and req.workspace_filter else None
-    cat_scope = list(req.catalogs) if req and req.catalogs else None
-    sch_scope = list(req.schemas) if req and req.schemas else None
 
-    async def gen():
-        # Set inside the generator too: the streaming body may run in a fresh
-        # context, so re-establish the OBO token + workspace/catalog/schema scope
-        # here (contextvars set here propagate to the probe tasks created downstream).
-        set_user_token(x_forwarded_access_token)
-        set_workspace_filter(wsf)
-        set_catalog_scope(cat_scope)
-        set_schema_scope(sch_scope)
-        try:
-            async for event in run_assessment_stream():
-                if event.get("type") == "complete":
-                    scorecard = {
-                        "overall": event["overall"],
-                        "pillars": event["pillars"],
-                        "top_gaps": event["top_gaps"],
-                        # What this run covered, so compare can refuse to silently
-                        # diff two runs over different populations / identities.
-                        "scope": _run_scope(wsf, cat_scope, sch_scope),
-                    }
-                    try:
-                        sid = await snapshots.save_snapshot(scorecard, created_by=principal)
-                        event["snapshot_id"] = sid
-                        event["snapshot_saved"] = sid is not None
-                    except Exception as e:
-                        logger.warning(f"snapshot save failed: {e}")
-                        event["snapshot_saved"] = False
-                yield f"data: {json.dumps(event)}\n\n"
-        except Exception as e:
-            # Assessment failures wrap SQL Warehouse errors, which quote the failing
-            # statement and the object names involved — never return that verbatim.
-            reference, message = safe_error(e, "assessment stream", logger)
-            yield f"data: {json.dumps({'type': 'error', 'error': message, 'reference': reference})}\n\n"
-        yield "data: [DONE]\n\n"
+@router.post("/assess/pillars/{pillar_key}")
+async def assess_pillar(
+    pillar_key: str,
+    req: AssessRequest = Body(default=AssessRequest()),
+    x_forwarded_access_token: Optional[str] = Header(default=None),
+):
+    """Run ONE readiness pillar in isolation against a scope, with no full 7-pillar
+    run (#190) — the fast programmatic path for iterating on a single probe.
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+    ``pillar_key`` must be one of the canonical keys (``uc_foundation``, ``metadata``,
+    ``relationships``, ``metrics``, ``genie_agents``, ``domains``, ``adoption``); any
+    other value → 400. The body carries the same scope (``catalogs`` / ``schemas`` /
+    ``workspace_filter``) and per-request behavior-flag overrides as a full run.
+
+    Returns the pillar's scorecard entry — ``{key, score, level, available, signals,
+    gaps, metrics, identity, source_queries, ...}``. A pillar whose data the caller
+    can't read degrades gracefully to ``available: false`` (never an error). Identity
+    runs under the same OBO-first / SP-fallback policy as the full assessment."""
+    if pillar_key not in PILLAR_KEYS:
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"Unknown pillar '{pillar_key}'.", "valid_keys": PILLAR_KEYS},
+        )
+    wsf, cat_scope, sch_scope = _scope_from(req)
+    behavior = _behavior_from(req)
+    try:
+        pillar = await run_single_pillar(
+            pillar_key,
+            user_token=x_forwarded_access_token,
+            workspace_filter=wsf,
+            catalogs=cat_scope,
+            schemas=sch_scope,
+            **behavior,
+        )
+    except UnknownPillar:
+        # Guarded above, but keep the contract explicit if PILLAR_KEYS drifts.
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"Unknown pillar '{pillar_key}'.", "valid_keys": PILLAR_KEYS},
+        )
+    except Exception as e:
+        reference, message = safe_error(e, f"single-pillar assessment {pillar_key}", logger)
+        return JSONResponse(status_code=500, content={"error": message, "reference": reference})
+    return pillar
 
 
 @router.get("/assess/history")
@@ -202,6 +375,11 @@ def _fmt_signal(sig: dict) -> str:
     return f"{head} — {detail}" if detail else head
 
 
+def _impact_label(text: str) -> str:
+    """An impact statement with its label, e.g. ``*Impact for Genie Ontology:* ...``."""
+    return f"*Impact for Genie Ontology:* {text}"
+
+
 def _assessment_markdown(sc: dict) -> str:
     """A deterministic Markdown readout of the scorecard: overall + stage, the
     per-pillar table (score / level / weight), top gaps, then per-pillar detail
@@ -236,9 +414,22 @@ def _assessment_markdown(sc: dict) -> str:
     elif stage:
         lines.append(f"**{stage}**")
         lines.append("")
+    excluded = [e if isinstance(e, dict) else {"name": str(e)} for e in (overall.get("excluded_pillars") or [])]
+    if excluded:
+        lines.append(f"_Not scored: {', '.join(e.get('name') or '' for e in excluded)}. The app couldn't measure "
+                     f"{'these pillars' if len(excluded) > 1 else 'this pillar'}, so "
+                     f"{'they are' if len(excluded) > 1 else 'it is'} left out of the overall score instead of "
+                     "counting as 0._")
+        for e in excluded:
+            if e.get("reason"):
+                lines.append(f"- {e.get('name')}: {e['reason']}")
+        lines.append("")
     if detail:
         lines.append(detail)
         lines.append("")
+    # Frames the score as Genie Ontology readiness (Private Preview; fixed text).
+    lines.append(overall.get("readiness_framing") or OVERALL_FRAMING)
+    lines.append("")
 
     # Per-pillar scorecard table.
     if pillars:
@@ -247,10 +438,13 @@ def _assessment_markdown(sc: dict) -> str:
         lines.append("| Pillar | Score | Maturity | Weight |")
         lines.append("| --- | --- | --- | --- |")
         for p in pillars:
-            score_cell = str(p.get("score")) if p.get("available", True) else "n/a"
+            score_cell = (str(p.get("score")) if p.get("available", True)
+                      else "not scored" if p.get("score_excluded") else "n/a")
+            maturity = ("—" if p.get("score_excluded")
+                        else 'L' + str(p.get('level')) + ' ' + (p.get('level_label') or ''))
             lines.append(
                 f"| {_cell(p.get('name'))} | {_cell(score_cell)} "
-                f"| {_cell('L' + str(p.get('level')) + ' ' + (p.get('level_label') or ''))} "
+                f"| {_cell(maturity)} "
                 f"| {_cell(p.get('weight'))} |"
             )
         lines.append("")
@@ -261,6 +455,8 @@ def _assessment_markdown(sc: dict) -> str:
         lines.append("")
         for g in top_gaps:
             lines.append(f"- **{g.get('pillar')}** — {g.get('gap')}")
+            if g.get("impact"):
+                lines.append(f"    - {_impact_label(g['impact'])}")
         lines.append("")
 
     # Per-pillar detail.
@@ -272,6 +468,8 @@ def _assessment_markdown(sc: dict) -> str:
             available = p.get("available", True)
             if available:
                 lines.append(f"### {name} — {p.get('score')}/100 (L{p.get('level')} {p.get('level_label') or ''})")
+            elif p.get("score_excluded"):
+                lines.append(f"### {name} — not scored")
             else:
                 lines.append(f"### {name} — not available")
             lines.append("")
@@ -285,6 +483,15 @@ def _assessment_markdown(sc: dict) -> str:
             summary = (p.get("summary") or p.get("short") or "").strip()
             if summary:
                 lines.append(summary)
+                lines.append("")
+
+            # Pillar-level impact, under the same rule as scoring. Legacy snapshots have
+            # no stored impact, so the rule is applied to the stored scores instead.
+            impact = p.get("impact") or pillar_impact(
+                p.get("key") or "", score=p.get("score") or 0.0,
+                has_gaps=bool(p.get("gaps")), available=p.get("available", True))
+            if impact:
+                lines.append(_impact_label(impact))
                 lines.append("")
 
             identity = p.get("identity") or {}
@@ -304,8 +511,12 @@ def _assessment_markdown(sc: dict) -> str:
             if gaps:
                 lines.append("**Gaps**")
                 lines.append("")
-                for g in gaps:
+                gap_impacts = p.get("gap_impacts") or []
+                for i, g in enumerate(gaps):
                     lines.append(f"- {g}")
+                    gi = gap_impacts[i] if i < len(gap_impacts) else None
+                    if gi:
+                        lines.append(f"    - {_impact_label(gi)}")
                 lines.append("")
 
             practices = p.get("best_practices") or []

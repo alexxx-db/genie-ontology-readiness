@@ -37,8 +37,7 @@ class PlanSaveOwnershipTest(unittest.IsolatedAsyncioTestCase):
 class ModelLookupFailureCacheTest(unittest.IsolatedAsyncioTestCase):
     async def test_failed_lookup_expires_after_failure_ttl(self):
         _shared._cache_clear()
-        with patch("server.config.get_workspace_host", return_value=None), \
-             patch("server.config.get_auth_headers", return_value={}):
+        with patch("server.sdk_client.workspace_client", AsyncMock(side_effect=RuntimeError("no host"))):
             await _shared.list_available_models()
         ts, _ = _shared._response_cache["serving_models"]
         # Entry is back-dated so it lives _FAILURE_TTL, not CACHE_TTL.

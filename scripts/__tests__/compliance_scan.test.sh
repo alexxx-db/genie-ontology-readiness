@@ -161,6 +161,31 @@ record_check "hardcoded workspace_id/account_id literal" \
   "$(scan '(workspace_id|account_id)["'\'' ]*[:=]["'\'' ]*["'\'']?[0-9]{12,}' \
      | grep -viE 'os\.environ|getenv|process\.env|\$\{|<[a-z_]+>' )"
 
+# Quoted long integers also catch workspace IDs in lists and SQL parameter maps,
+# where there is no adjacent workspace_id key. Require a complete single- or
+# double-quoted 15–16 digit value: unquoted timestamps, longer numbers, hostnames,
+# and short synthetic fixture IDs are outside this check. Use short fake IDs.
+WORKSPACE_ID_RE="\"[0-9]{15,16}\"|'[0-9]{15,16}'"
+# Exercise both quote styles and boundaries without storing long fixture IDs.
+_workspace_id_selftest() {
+  local digits quoted
+  digits="$(printf '%016d' 0)"
+  for quoted in "\"$digits\"" "'${digits:1}'"; do
+    printf '%s\n' "$quoted" | grep -Eq "$WORKSPACE_ID_RE" || {
+      echo "SELFTEST FAIL: quoted workspace-shaped ID was not flagged" >&2; exit 2;
+    }
+  done
+  for quoted in "$digits" "\"${digits:2}\"" "'${digits}0'" "\"host-$digits\"" '"111"'; do
+    if printf '%s\n' "$quoted" | grep -Eq "$WORKSPACE_ID_RE"; then
+      echo "SELFTEST FAIL: non-workspace-shaped value was flagged" >&2; exit 2
+    fi
+  done
+}
+_workspace_id_selftest
+
+record_check "quoted workspace-id-shaped numeric literal (15–16 digits)" \
+  "$(scan "$WORKSPACE_ID_RE")"
+
 # 2d. allan.cao personal filesystem paths embedded as DATA (e.g. /Users/allan.cao/...
 # or /Workspace/Users/allan.cao@...). The owner-contact EMAIL is allowed (2f); a
 # personal home path baked into code/data is not.
@@ -173,11 +198,43 @@ record_check "personal filesystem path (/Users/allan.cao, /Workspace/Users/allan
 # security-reporting addresses (allowed; bugbounty@ is the databricks-solutions
 # org-standard SECURITY.md contact). example.com / example.org are RFC-2606 doc
 # placeholders (allowed). npm-scoped names like @types, @vitejs etc. are not emails
-# (excluded by leading @). Anything else that looks like a real person@company
-# email is flagged.
+# (excluded by leading @). A genuine Git SSH-URL user (scp `git@host:path` or
+# `ssh://git@host/...`) is stripped PER MATCH (not per line), so a real email
+# elsewhere on the same line is still flagged; a bare `git@host` with no SSH-URL
+# syntax is NOT excluded. Anything else that looks like a real person@company email
+# is flagged.
+EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+EMAIL_ALLOW='allan\.cao@databricks\.com|security@databricks\.com|bugbounty@databricks\.com|@example\.(com|org|net)|(^|[^A-Za-z0-9._%+-])@(types|vitejs|tailwindcss|databricks|radix-ui|testing-library|babel|eslint|rollup|vitejs)'
+
+# stdin: candidate lines -> lines that STILL contain a non-allowlisted real email after
+# removing genuine Git SSH-URL users. The two seds strip only the `git@<host>` token of a
+# scp URL (`git@host:`) or an `ssh://git@host` URL, leaving the rest of the line (and any
+# other email on it) intact.
+filter_real_emails() {
+  sed -E 's#ssh://git@[A-Za-z0-9.-]+#ssh://#g; s#(^|[^A-Za-z0-9._%+-])git@[A-Za-z0-9.-]+\.[A-Za-z]{2,}:#\1:#g' \
+    | { grep -E "$EMAIL_RE" || true; } \
+    | { grep -viE "$EMAIL_ALLOW" || true; }
+}
+
 record_check "real email address (not owner-contact / example.*)" \
-  "$(scan '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' \
-     | grep -viE 'allan\.cao@databricks\.com|security@databricks\.com|bugbounty@databricks\.com|@example\.(com|org|net)|(^|[^A-Za-z0-9._%+-])@(types|vitejs|tailwindcss|databricks|radix-ui|testing-library|babel|eslint|rollup|vitejs)' )"
+  "$(scan "$EMAIL_RE" | filter_real_emails)"
+
+# Self-test the SSH-git exception so a future edit cannot silently neuter it: a real email
+# beside an SSH URL must still FLAG; a pure SSH URL (scp or ssh://) must NOT; a bare git@host
+# with no SSH-URL syntax must still FLAG. (This script excludes itself from the scan above,
+# so these literals are not themselves reported.)
+_email_selftest() {
+  local got
+  got="$(printf 'f:1:git@github.com:org/repo.git owner@company.com\n' | filter_real_emails)"
+  [[ "$got" == *owner@company.com* ]] || { echo "SELFTEST FAIL: real email beside an SSH URL was not flagged" >&2; exit 2; }
+  got="$(printf 'f:2:remote git@github.com:org/repo.git only\n' | filter_real_emails)"
+  [[ -z "$got" ]] || { echo "SELFTEST FAIL: scp SSH URL was flagged as an email: $got" >&2; exit 2; }
+  got="$(printf 'f:3:ssh://git@gitlab.com/org/repo.git\n' | filter_real_emails)"
+  [[ -z "$got" ]] || { echo "SELFTEST FAIL: ssh:// URL was flagged as an email: $got" >&2; exit 2; }
+  got="$(printf 'f:4:contact git@company.com please\n' | filter_real_emails)"
+  [[ "$got" == *git@company.com* ]] || { echo "SELFTEST FAIL: bare non-SSH git@host was not flagged" >&2; exit 2; }
+}
+_email_selftest
 
 # 2f. Data files that must be inspected for real datasets. This repo ships NO
 # .csv/.parquet/.jsonl data files (it reads the customer's live environment).
