@@ -433,8 +433,8 @@ class GenieFallbackTest(unittest.IsolatedAsyncioTestCase):
         ctx = (self.assertLogs(level="WARNING") if expect_warning
                else contextlib.nullcontext())
         with patch.object(identity_mod, "get_user_token", lambda: token), \
-             patch.object(identity_mod, "FORCE_SP", False), \
-             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", fallback), \
+             patch.object(identity_mod, "_effective_force_sp", lambda: False), \
+             patch.object(genie_client, "genie_allow_sp_fallback", lambda: fallback), \
              patch.object(genie_client, "workspace_client", self._builder(list(statuses), seen)):
             with ctx:
                 result, wc, identity = await genie_client._post_with_identity("/p", {})
@@ -469,8 +469,8 @@ class GenieFallbackTest(unittest.IsolatedAsyncioTestCase):
         from server import genie_client, identity as identity_mod
         seen: list = []
         with patch.object(identity_mod, "get_user_token", lambda: "viewer-token"), \
-             patch.object(identity_mod, "FORCE_SP", False), \
-             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", False), \
+             patch.object(identity_mod, "_effective_force_sp", lambda: False), \
+             patch.object(genie_client, "genie_allow_sp_fallback", lambda: False), \
              patch.object(genie_client, "workspace_client", self._builder([403], seen)):
             with self.assertRaises(genie_client.GenieIdentityUnavailable):
                 await genie_client._post_with_identity("/p", {})
@@ -480,8 +480,8 @@ class GenieFallbackTest(unittest.IsolatedAsyncioTestCase):
         from server import genie_client, identity as identity_mod
         seen: list = []
         with patch.object(identity_mod, "get_user_token", lambda: None), \
-             patch.object(identity_mod, "FORCE_SP", False), \
-             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", False), \
+             patch.object(identity_mod, "_effective_force_sp", lambda: False), \
+             patch.object(genie_client, "genie_allow_sp_fallback", lambda: False), \
              patch.object(genie_client, "workspace_client", self._builder([200], seen)):
             with self.assertRaises(genie_client.GenieIdentityUnavailable):
                 await genie_client._post_with_identity("/p", {})
@@ -491,8 +491,8 @@ class GenieFallbackTest(unittest.IsolatedAsyncioTestCase):
         from server import genie_client, identity as identity_mod
         seen: list = []
         with patch.object(identity_mod, "get_user_token", lambda: "viewer-token"), \
-             patch.object(identity_mod, "FORCE_SP", False), \
-             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(identity_mod, "_effective_force_sp", lambda: False), \
+             patch.object(genie_client, "genie_allow_sp_fallback", lambda: True), \
              patch.object(genie_client, "workspace_client", self._builder([500], seen)):
             with self.assertRaises(Exception):
                 await genie_client._post_with_identity("/p", {})
@@ -505,8 +505,8 @@ class GenieFallbackTest(unittest.IsolatedAsyncioTestCase):
         from server import genie_client, identity as identity_mod
         seen: list = []
         with patch.object(identity_mod, "get_user_token", lambda: None), \
-             patch.object(identity_mod, "FORCE_SP", False), \
-             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(identity_mod, "_effective_force_sp", lambda: False), \
+             patch.object(genie_client, "genie_allow_sp_fallback", lambda: True), \
              patch.object(genie_client, "workspace_client", self._builder([403], seen)):
             with self.assertRaises(genie_client.GenieIdentityUnavailable):
                 await genie_client._post_with_identity("/p", {})
@@ -519,8 +519,8 @@ class GenieFallbackTest(unittest.IsolatedAsyncioTestCase):
         from server import genie_client, identity as identity_mod
         seen: list = []
         with patch.object(identity_mod, "get_user_token", lambda: None), \
-             patch.object(identity_mod, "FORCE_SP", False), \
-             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(identity_mod, "_effective_force_sp", lambda: False), \
+             patch.object(genie_client, "genie_allow_sp_fallback", lambda: True), \
              patch.object(genie_client, "workspace_client", self._builder([500], seen)):
             with self.assertRaises(InternalError):
                 await genie_client._post_with_identity("/p", {})
@@ -533,8 +533,8 @@ class GenieFallbackTest(unittest.IsolatedAsyncioTestCase):
         from server import genie_client, identity as identity_mod
         seen: list = []
         with patch.object(identity_mod, "get_user_token", lambda: "viewer-token"), \
-             patch.object(identity_mod, "FORCE_SP", False), \
-             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(identity_mod, "_effective_force_sp", lambda: False), \
+             patch.object(genie_client, "genie_allow_sp_fallback", lambda: True), \
              patch.object(genie_client, "workspace_client", self._builder([403, 500], seen)):
             with self.assertRaises(InternalError):
                 await genie_client._post_with_identity("/p", {})
@@ -545,8 +545,8 @@ class GenieFallbackTest(unittest.IsolatedAsyncioTestCase):
         from server import genie_client, identity as identity_mod
         seen: list = []
         with patch.object(identity_mod, "get_user_token", lambda: "viewer-token"), \
-             patch.object(identity_mod, "FORCE_SP", False), \
-             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(identity_mod, "_effective_force_sp", lambda: False), \
+             patch.object(genie_client, "genie_allow_sp_fallback", lambda: True), \
              patch.object(genie_client, "workspace_client", self._builder([403, 401], seen)):
             with self.assertRaises(genie_client.GenieIdentityUnavailable):
                 await genie_client._post_with_identity("/p", {})
@@ -563,8 +563,8 @@ class GenieFallbackTest(unittest.IsolatedAsyncioTestCase):
             return GenieFallbackTest._FakeWC(GenieFallbackTest._FakeApi([200], [], "obo"))
 
         with patch.object(identity_mod, "get_user_token", lambda: "viewer-token"), \
-             patch.object(identity_mod, "FORCE_SP", False), \
-             patch.object(genie_client, "GENIE_ALLOW_SP_FALLBACK", True), \
+             patch.object(identity_mod, "_effective_force_sp", lambda: False), \
+             patch.object(genie_client, "genie_allow_sp_fallback", lambda: True), \
              patch.object(genie_client, "workspace_client", build):
             await genie_client._post_with_identity("/p", {})
         self.assertTrue(seen_kwargs)

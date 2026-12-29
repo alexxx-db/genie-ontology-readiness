@@ -28,7 +28,8 @@ from databricks.sdk.service.sql import (
 )
 
 from server.behavior_flags import effective, force_sp_override
-from server.config import get_user_token, FORCE_SP, WAREHOUSE_ID, CATALOG, SCHEMA
+from server.config import get_user_token, WAREHOUSE_ID, CATALOG, SCHEMA
+from server.effective_config import force_sp as _effective_force_sp
 from server.identity import (  # noqa: F401
     run_obo_with_sp_fallback, is_authz_error, _AUTHZ_MARKERS, _DENIAL_MARKERS, _NOT_FOUND_MARKERS,
 )
@@ -73,14 +74,17 @@ def record_rest_identity() -> None:
     SP. REST reads have no per-call force_sp or fallback, so those modes don't apply.
 
     SP-only mode is the EFFECTIVE force_sp — the per-request override (behavior_flags,
-    #190) layered over the deploy-time FORCE_SP knob — not the raw module constant. A
-    request may override a deployed FORCE_SP=True with force_sp=False, which re-enables
-    OBO for that call (get_user_token() reflects the same effective value); attributing
-    such a successful OBO read as 'sp_forced_env' would report an identity inconsistent
-    with the credential actually used. The env-vs-call label mirrors identity.py: the
-    deploy knob drives 'sp_forced_env', a per-request override 'sp_forced_call'."""
-    if effective(force_sp_override(), FORCE_SP):
-        record_identity("sp_forced_env" if FORCE_SP else "sp_forced_call")
+    #190) layered over the admin-persisted override and the deploy-time FORCE_SP default
+    (effective_config, #192) — not the raw module constant. A request may override a
+    deployed FORCE_SP=True with force_sp=False, which re-enables OBO for that call
+    (get_user_token() reflects the same effective value); attributing such a successful
+    OBO read as 'sp_forced_env' would report an identity inconsistent with the credential
+    actually used. The env-vs-call label mirrors identity.py: the deployment-global value
+    (admin override → env default) drives 'sp_forced_env', a per-request override
+    'sp_forced_call'."""
+    force_sp_deploy = _effective_force_sp()
+    if effective(force_sp_override(), force_sp_deploy):
+        record_identity("sp_forced_env" if force_sp_deploy else "sp_forced_call")
     elif get_user_token():
         record_identity("obo")
     else:
@@ -260,7 +264,7 @@ async def execute_sql(query: str, parameters: Optional[dict[str, Any]] = None, f
     # ``allow_sp_fallback=False`` only bites when an OBO read is actually attempted:
     # with no viewer identity (FORCE_SP, a forced call, no forwarded token) the SP is
     # the only identity there is, so the read still runs as the SP.
-    obo_attempted = (not force_sp and not effective(force_sp_override(), FORCE_SP)
+    obo_attempted = (not force_sp and not effective(force_sp_override(), _effective_force_sp())
                      and bool(get_user_token()))
     return await run_obo_with_sp_fallback(
         attempt, force_sp=force_sp, authz_error=_is_authz_error, record=record_identity,

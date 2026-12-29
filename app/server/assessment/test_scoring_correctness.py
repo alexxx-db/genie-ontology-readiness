@@ -54,8 +54,8 @@ class UserScopeNoSpFallbackTest(unittest.IsolatedAsyncioTestCase):
         once = AsyncMock(side_effect=RuntimeError("PERMISSION_DENIED"))
         with patch.object(sql_client, "get_user_token", return_value="viewer"), \
              patch.object(identity, "get_user_token", return_value="viewer"), \
-             patch.object(sql_client, "FORCE_SP", False), \
-             patch.object(identity, "FORCE_SP", False), \
+             patch.object(sql_client, "_effective_force_sp", lambda: False), \
+             patch.object(identity, "_effective_force_sp", lambda: False), \
              patch.object(sql_client, "_execute_once", once):
             with self.assertRaises(RuntimeError):
                 await sql_client.execute_sql("SELECT 1", allow_sp_fallback=False)
